@@ -104,6 +104,67 @@ def scoped_names(f):
     f.bw('remove','Team/fix.1','--confirm','--discard-packages')
 
 
+def discard_ignored(f):
+    (f.repo/'.gitignore').write_text('node_modules/\n.env\ndist/\n*.log\n')
+    f.call('git','commit','-qam','ignore output')
+    root=Path(f.bw('ready','built').stdout.strip())
+    slot=root.parent
+    def refused(*flags,why):
+        error=f.bw('remove','built',*flags,ok=False).stderr
+        assert why in error,error
+        assert root.exists() and (root/'node_modules/dep0/index.js').exists()
+    (root/'dist/app').mkdir(parents=True)
+    (root/'dist/app/index.js').write_text('built')
+    (root/'.env').write_text('SECRET=1')
+    (root/'src').mkdir()
+    (root/'src/run.log').write_text('log')
+    packages,ignored,confirm='--discard-packages','--discard-ignored','--confirm'
+    refused(packages,confirm,why=ignored)
+    refused(ignored,confirm,why=packages)
+    refused(ignored,ignored,why='duplicate')
+    # Untracked work beside ignored files is never covered by the option.
+    (root/'src/new.js').write_text('work')
+    refused(packages,ignored,confirm,why='pending changes')
+    (root/'src/new.js').unlink()
+    (root/'build.js').write_text('edited')
+    refused(packages,ignored,confirm,why='pending changes')
+    f.call('git','checkout','-q','build.js',cwd=root)
+    # Nor is a separate repository, which may hold the only copy of its commits.
+    nested=root/'dist/vendor/tool'
+    nested.mkdir(parents=True)
+    f.call('git','init','-q',nested)
+    (nested/'code').write_text('work')
+    f.call('git','add','.',cwd=nested)
+    f.call('git','commit','-qm','only copy',cwd=nested)
+    f.env['LC_ALL']='de_DE.UTF-8'
+    refused(packages,ignored,confirm,why='another repository')
+    del f.env['LC_ALL']
+    nested.rename(f.lab/'tool')
+    preview=f.bw('remove','built',packages,ignored).stdout
+    listed=[x.split('ignored ',1)[1] for x in preview.splitlines() if x.startswith('Would delete ignored ')]
+    assert sorted(listed)==['.env','dist/','src/'],preview
+    assert f'bw remove built {packages} {ignored} {confirm}' in preview
+    assert (root/'.env').read_text()=='SECRET=1' and (root/'dist/app/index.js').exists()
+    done=f.bw('remove','built',confirm,ignored,packages).stdout
+    assert 'Deleted ignored dist/' in done and not slot.exists()
+    f.call('git','rev-parse','--verify','refs/heads/built')
+    assert (f.repo/'node_modules/dep0/index.js').read_text()=='export default 1'
+    # Without private packages, only the ignored option is needed.
+    plain=f.new('plain')
+    (plain/'debug.log').write_text('log')
+    f.bw('remove','plain',confirm,ok=False)
+    f.bw('remove','plain',ignored,confirm)
+    assert not plain.exists()
+
+
+def nothing_to_recover(f):
+    root=Path(f.bw('ready','fine').stdout.strip())
+    (root/'draft').write_text('keep')
+    result=f.bw('recover','fine','--idle')
+    assert 'Nothing to recover' in result.stderr and Path(result.stdout.strip())==root
+    assert (root/'draft').read_text()=='keep' and status(f)['fine']['packages']=='private'
+
+
 def slot_aliases(f):
     names=['job/a','job-a','job.a','Job-A']
     # Distinguish even case-only workspace aliases on case-insensitive disks.
@@ -4541,7 +4602,7 @@ def parallel_ready(f):
 
 if __name__=='__main__':
     if not __debug__:raise SystemExit('Enable Python assertions')
-    for case in [agent_claims,registration_extras,historical_stack,registration_edits,scoped_layout,adjacent_scopes,filtered_checkout,repeated_merge,preserved_merge,checkout_settings,preserved_times,checkout_guard,frozen_guard,omitted_registration,queued_registration,pending_registration,broken_registration,pending_pick,hidden_submodule,status_head,hidden_status,operation_status,status_drift,path_readers,list_failure,combined_lookup,selected_unborn,identical_recovery,replaced_objects,shallow_review,relative_include,identical_history,replacement_tree,ancestry_failure,transfer_checks,relative_global,relative_start,parallel_reopen,packed_drift,retry_occupied,parallel_branches,vanished_worktree,vanished_parent,service_cleanup,service_locks,ancestor_locks,fresh_directory_links,mixed_installations,nested_installation,many_installations,registration_retry,last_registration,parallel_removal,compile_link,cache_tracking,cache_case,cache_repositories,automatic_cache,removal_guards,first_install_cleanup,cache_replacements,cache_unborn,cache_aliases,directory_links,deep_packages,wide_packages,merge_collisions,merge_settings,merge_strategies,merge_repeat,merge_concurrent,index_hook,new_registration,mixed_virtual,virtual_layout,virtual_view,nested_view,workspace_layout,workspace_view,reftable_interrupt,unborn_refs,reftable_names,snapshot_advice,branch_case,branch_prefix_race,lock_advice,scoped_names,slot_aliases,dirty_attribute_removal,dirty_selection,dirty_checkout,dirty_interrupt,dirty_rename,dirty_drift,dirty_hooks,dirty_fallback,local_install,filtered_links,prior_install,ready_without_bun,relocated_links,relocation_chain,filtered_scopes,partitioned_packages,remove_queued,removal_rollback,removal_interrupt,removal_orphan,removal_monitor,removal_swap,removal_links,publication_progress,
+    for case in [agent_claims,discard_ignored,nothing_to_recover,registration_extras,historical_stack,registration_edits,scoped_layout,adjacent_scopes,filtered_checkout,repeated_merge,preserved_merge,checkout_settings,preserved_times,checkout_guard,frozen_guard,omitted_registration,queued_registration,pending_registration,broken_registration,pending_pick,hidden_submodule,status_head,hidden_status,operation_status,status_drift,path_readers,list_failure,combined_lookup,selected_unborn,identical_recovery,replaced_objects,shallow_review,relative_include,identical_history,replacement_tree,ancestry_failure,transfer_checks,relative_global,relative_start,parallel_reopen,packed_drift,retry_occupied,parallel_branches,vanished_worktree,vanished_parent,service_cleanup,service_locks,ancestor_locks,fresh_directory_links,mixed_installations,nested_installation,many_installations,registration_retry,last_registration,parallel_removal,compile_link,cache_tracking,cache_case,cache_repositories,automatic_cache,removal_guards,first_install_cleanup,cache_replacements,cache_unborn,cache_aliases,directory_links,deep_packages,wide_packages,merge_collisions,merge_settings,merge_strategies,merge_repeat,merge_concurrent,index_hook,new_registration,mixed_virtual,virtual_layout,virtual_view,nested_view,workspace_layout,workspace_view,reftable_interrupt,unborn_refs,reftable_names,snapshot_advice,branch_case,branch_prefix_race,lock_advice,scoped_names,slot_aliases,dirty_attribute_removal,dirty_selection,dirty_checkout,dirty_interrupt,dirty_rename,dirty_drift,dirty_hooks,dirty_fallback,local_install,filtered_links,prior_install,ready_without_bun,relocated_links,relocation_chain,filtered_scopes,partitioned_packages,remove_queued,removal_rollback,removal_interrupt,removal_orphan,removal_monitor,removal_swap,removal_links,publication_progress,
                  registration_races,stalled_scan,delayed_ready,waiting_changes,publication_handoff,delayed_publication,native_configuration,parallel_ready,
                  inside_checkout,changed_branch,relative_registration,decomposed_registration,private_root_changes,nested_packages,
                  selection,preservation,active,existing_feature,native_ready,interrupted_checkout,writable_packages,
