@@ -1,5 +1,5 @@
 ---
-"@polariselabs/bloodwork": minor
+"@polarise/bloodwork": minor
 ---
 
 First alpha. `bw add` opens a Git worktree with private, writable copies of installed packages on Apple silicon Macs. `bw pulse` lists managed worktrees, `--create-only` refuses a name already in use, and the npm package can set up Codex and Claude Code.

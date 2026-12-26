@@ -133,7 +133,7 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
       - run: |
-          if npm view "@polariselabs/bloodwork@$VERSION" version 2>/dev/null | grep -qxF "$VERSION"; then
+          if npm view "@polarise/bloodwork@$VERSION" version 2>/dev/null | grep -qxF "$VERSION"; then
             echo "Already on npm"; exit 0
           fi
           gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern '*-macos-arm64.tgz' --pattern SHA256SUMS

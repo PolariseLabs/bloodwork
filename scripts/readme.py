@@ -43,7 +43,7 @@ tools directly in the new directory.
 ## Install
 
 ```sh
-npm install -g @polariselabs/bloodwork@alpha
+npm install -g @polarise/bloodwork@alpha
 bw --version
 ```
 
@@ -52,7 +52,7 @@ or runtime dependencies on Node. If either command is taken, use a separate
 prefix and call the CLI by its full path.
 
 ```sh
-npm install -g --prefix "$HOME/.bloodwork-cli" @polariselabs/bloodwork@alpha
+npm install -g --prefix "$HOME/.bloodwork-cli" @polarise/bloodwork@alpha
 "$HOME/.bloodwork-cli/bin/bloodwork" --version
 ```
 
@@ -62,7 +62,7 @@ After a global npm install, choose `codex`, `claude` or `both`. For a separate
 prefix, pass the same `--prefix` argument to `npm root -g`.
 
 ```sh
-node "$(npm root -g)/@polariselabs/bloodwork/agents/setup.mjs" both
+node "$(npm root -g)/@polarise/bloodwork/agents/setup.mjs" both
 ```
 
 Start a fresh session to load the personal skill. Append `--default` to prefer
