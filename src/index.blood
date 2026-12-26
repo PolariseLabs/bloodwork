@@ -143,34 +143,50 @@ priv fn scan_index(base: Repository, v: [u8], index_time: i64, mut tracked: Set<
     true
 }
 
-// Match Git's two registration formats exactly. Relative references
-// here are between sibling directories, never arbitrary paths from .git.
-priv fn registered_admin(repo: str, root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    if std.sys.Fs.stat(root)?.kind != .Dir { return "" }
+// Git on macOS can precompose the worktree argument but keep the original
+// repository spelling. Ask the same Git for its spelling only on a mismatch.
+// Both directions must still match exactly, including relative paths.
+priv fn registered_admin(repo: str, root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let info = std.sys.Fs.stat(root)?
+    if info.kind != .Dir { return "" }
     let marker = read_marker("$root/.git")?
-    let prefix = "gitdir: $repo/.git/worktrees/"
-    let backlink = "$root/.git\n"
-    if !marker.starts_with(prefix) {
-        let parent = std.path.parent(repo) ?? ""
-        if parent.is_empty() || parent == "/" || !root.starts_with("${home_for(repo)}/") { return "" }
-        let suffix = root[parent.len() + 1..root.len()].clone()
+    // Relative links are only valid for the two managed sibling layouts.
+    if marker.starts_with("gitdir: ../") {
+        let store = home_for(repo)
+        if (std.path.parent(repo) ?? "/") == "/" || !root.starts_with("$store/") { return "" }
+        let suffix = root[store.len() + 1..root.len()].clone()
         let depth = suffix.split("/").len()
-        let relative = if depth == 3 && suffix.ends_with("/project") { "../../.." }
-            else if depth == 4 && suffix.ends_with("/fs/project") { "../../../.." }
-            else { return "" }
-        prefix = "gitdir: $relative/${repo[parent.len() + 1..repo.len()]}/.git/worktrees/"
-        backlink = "../../../../$suffix/.git\n"
+        if !(depth == 2 && suffix.ends_with("/project") || depth == 3 && suffix.ends_with("/fs/project")) { return "" }
+    } else if !marker.starts_with("gitdir: $repo/.git/worktrees/") { return "" }
+    let admin = match_registration(repo, root, marker)?
+    if !admin.is_empty() || std.text.is_ascii(root) { return admin.clone() }
+    let path = git(repo, ["-c", "core.precomposeUnicode=true", "rev-parse", "--no-revs", "--no-flags", "--", root.clone()])?
+    if !path.starts_with("/") || !path.ends_with("\n") { return "" }
+    let composed = path[0..path.len() - 1]
+    if composed == root { return "" }
+    let other = std.sys.Fs.stat(composed)?
+    if other.kind != .Dir || info.dev != other.dev || info.inode != other.inode { return "" }
+    match_registration(repo, composed, marker)?
+}
+
+priv fn match_registration(repo: str, root: str, marker: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let prefix = "gitdir: $repo/.git/worktrees/"
+    let relative = !marker.starts_with(prefix)
+    if relative {
+        let dir = "$repo/.git/worktrees"
+        prefix = "gitdir: ${std.path.relative(root, dir)}/"
     }
     if !marker.starts_with(prefix) || !marker.ends_with("\n") || marker.len() <= prefix.len() + 1 { return "" }
     let id = marker[prefix.len()..marker.len() - 1]
     if id.contains("/") || id.contains("\n") || id != id.trim() || id == "." || id == ".." { return "" }
     let admin = "$repo/.git/worktrees/$id"
+    let backlink = if relative { "${std.path.relative(admin, root)}/.git\n" } else { "$root/.git\n" }
     if std.sys.Fs.stat("$repo/.git/worktrees")?.kind != .Dir || std.sys.Fs.stat(admin)?.kind != .Dir || read_marker("$admin/commondir")? != "../..\n" ||
         read_marker("$admin/gitdir")? != backlink { return "" }
     admin
 }
 
-priv fn worktree_admin(repo: str, root: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn worktree_admin(repo: str, root: str, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let admin = registered_admin(repo, root)?
     if admin.is_empty() || read_marker("$admin/HEAD")? != "ref: refs/heads/$name\n" { return "" }
     admin
@@ -270,7 +286,7 @@ priv fn moved_entries(root: str, mut fresh: [u8]) -> bool needs { std.sys.Fs } f
     true
 }
 
-priv fn seed_index(base: Repository, root: str, name: str, move fresh: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+priv fn seed_index(base: Repository, root: str, name: str, move fresh: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
     let repo = base.root
     if fresh.is_empty() { return false }
     let admin = worktree_admin(repo, root, name)?

@@ -1,0 +1,14 @@
+{
+  "name": "@polariselabs/bloodwork",
+  "version": "0.9.0-alpha.1",
+  "private": true,
+  "description": "Release tooling for Bloodwork. scripts/npm_package.py builds the published package.",
+  "license": "MIT",
+  "scripts": {
+    "changeset": "changeset",
+    "version": "changeset version && python3 -B scripts/version.py && npm install --package-lock-only --ignore-scripts --no-audit --no-fund"
+  },
+  "devDependencies": {
+    "@changesets/cli": "3.2.0"
+  }
+}
