@@ -156,9 +156,50 @@ priv fn attach(slot: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } f
     if !mounted(slot)? { fail invalid(slot) }
 }
 
-priv fn pause(slot: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+// Find the disk still attached for this exact image, or "" if there is none.
+priv fn attached_disk(image: str) -> str needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/hdiutil")
+    cmd.args = ["info"]
+    cmd.timeout_ns = 60000000000
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 0 }) {
+        std.sys.Stdio.eprintln(result.stderr)
+        fail invalid("/usr/bin/hdiutil")
+    }
+    let ours = false
+    for line in result.stdout.split("\n") {
+        if line.starts_with("image-path ") { ours = line.ends_with(" : $image") }
+        if ours && line.starts_with("/dev/disk") { return line.split("\t")[0].trim().clone() }
+    }
+    ""
+}
+
+// Another process, such as a system scan, can hold the disk for a moment.
+// hdiutil then reports busy (16), sometimes after unmounting the folder but
+// before ejecting the disk. Retry without force, and look the disk up by
+// image each time so a reused disk number is never ejected.
+priv fn release(slot: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let name = image_name(slot)?
+    let image = std.sys.Fs.resolve("$slot/$name")?
+    for attempt in 0..12 {
+        let target = if mounted(slot)? { "$slot/fs" } else { attached_disk(image)? }
+        if target.is_empty() { return }
+        let cmd = std.sys.command("/usr/bin/hdiutil")
+        cmd.args = ["detach", target]
+        cmd.timeout_ns = 1800000000000
+        let result = std.sys.Process.run_status(cmd)?
+        if result.status is .Code { code: 0 } { return }
+        if !(result.status is .Code { code: 16 }) || attempt == 11 {
+            std.sys.Stdio.eprintln(result.stderr)
+            fail invalid("$slot, close programs using it and retry")
+        }
+        std.tasks.sleep(std.time.millis(400)) catch { std.tasks.Cancelled { .. } => fail invalid(slot) }
+    }
+}
+
+priv fn pause(slot: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     if !mounted(slot)? { fail invalid(slot) }
-    run("/usr/bin/hdiutil", ["detach", "$slot/fs"])?
+    release(slot)?
 }
 
 priv fn create_slot(slot: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -166,7 +207,7 @@ priv fn create_slot(slot: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.create_dir_mode("$slot/fs", 448)?
 }
 
-priv fn prepare(src: str, store: str, classic: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn prepare(src: str, store: str, classic: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let source = std.sys.Fs.resolve(src)?
     if source == "/" || store.starts_with("$source/") || std.sys.Fs.stat(source)?.kind != .Dir { fail invalid(src) }
     std.sys.Fs.create_dir_mode(store, 448)?
@@ -264,13 +305,13 @@ priv fn list_sessions(store: str) needs { std.sys.Fs, std.sys.Stdio, Darwin } fa
 
 // Only called for a scratch image exclusively created by this invocation.
 // Never walk the mount path unless detach succeeded and the directory is empty.
-priv fn discard_scratch(slot: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn discard_scratch(slot: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     pause(slot)?
     if mounted(slot)? || !std.sys.Fs.list("$slot/fs")?.is_empty() { fail invalid(slot) }
     std.sys.Fs.remove_tree(slot)?
 }
 
-priv fn verify(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+priv fn verify(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
     let store = std.sys.Fs.resolve(args[1])?
     let name = args[2]
     if !valid_name(name) || std.sys.Fs.read("$store/format")? != std.bytes.of_str("bloodwork-1") { fail invalid(store) }
@@ -298,7 +339,7 @@ priv fn verify(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
     }
 }
 
-priv fn export_session(store: str, slot: str, destination: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+priv fn export_session(store: str, slot: str, destination: str, selected: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
     let out = std.sys.Fs.resolve(destination)?
     if !mounted(slot)? || out.starts_with("$store/") { fail invalid(slot) }
     let parent = if std.sys.Fs.exists("$slot/origin")? { "$slot/origin" } else { "$store/base" }
@@ -461,7 +502,7 @@ priv fn native_dispatch(store: str, args: Vec<str>, selected: Vec<str>, live: bo
     fail invalid(args[0])
 }
 
-priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+priv fn dispatch(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
     if args.len() == 4 && args[0] == "open" {
         return open_workspace(args[1], args[2], args[3], true)?
     }
