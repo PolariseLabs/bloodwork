@@ -7,7 +7,7 @@ Git worktrees with private, writable copies of installed packages for Apple sili
 > **Bloodwork is in alpha.** Expect bugs and breaking changes. Commit or back up
 > your work before using it on a repository you care about.
 
-**0.8.1-rc.44** · Alpha · macOS on arm64 · APFS · Git
+**0.9.0-alpha.1** · Alpha · macOS on arm64 · APFS · Git
 
 Each agent gets a directory, a Git branch and its own staging area. APFS clones
 share file data until it changes. Use your editor, package manager and build
@@ -18,7 +18,7 @@ tools directly in the new directory.
 With the tested tarball in the current directory, run
 
 ```sh
-npm install -g ./bloodwork-0.8.1-rc.44-macos-arm64.tgz
+npm install -g ./bloodwork-0.9.0-alpha.1-macos-arm64.tgz
 bw --version
 ```
 
@@ -27,7 +27,7 @@ or runtime dependencies on Node. If either command is taken, use a separate
 prefix and call the CLI by its full path.
 
 ```sh
-npm install -g --prefix "$HOME/.bloodwork-cli" ./bloodwork-0.8.1-rc.44-macos-arm64.tgz
+npm install -g --prefix "$HOME/.bloodwork-cli" ./bloodwork-0.9.0-alpha.1-macos-arm64.tgz
 "$HOME/.bloodwork-cli/bin/bloodwork" --version
 ```
 

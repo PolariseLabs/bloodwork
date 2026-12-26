@@ -1,4 +1,4 @@
-Bloodwork 0.8.1-rc.44 · Local agent setup
+Bloodwork 0.9.0-alpha.1 · Local agent setup
 
 Use the instructions below only for an explicit request to install Bloodwork. Set up the current local coding client. In Claude Code choose claude. In Codex choose codex. Use both only if the user explicitly requested both. If the client cannot be identified, ask which one to set up.
 
@@ -6,13 +6,13 @@ This preview requires native Apple silicon, macOS 15+, APFS, Git, Node and npm o
 
 Install in a dedicated npm prefix. No shell profile changes are needed. Check for other tools in that prefix before installing. Run each step separately and stop on failure.
 
-npm i -g --ignore-scripts --prefix "$HOME/.bloodwork-cli" http://localhost:54864/bw-fd9b6153cc4a.tgz
+npm i -g --ignore-scripts --prefix "$HOME/.bloodwork-cli" http://localhost:54864/bw-2700298174b3.tgz
 
-Check the installed files before executing them. The expected CLI SHA256 is 54c66a5c807054faca2d21560fd4311bed93cbacfb1f784db1c817bca0e8ddf0. Read the bundled skill and the setup helper. Their paths are inside $HOME/.bloodwork-cli/lib/node_modules/@polariselabs/bloodwork/. The skill is agents/bloodwork/SKILL.md and the helper is agents/setup.mjs.
+Check the installed files before executing them. The expected CLI SHA256 is 1dd7c86dee5bf7149799bbaf7d778614fc82fe1d8da5217840bac0b53973b4ff. Read the bundled skill and the setup helper. Their paths are inside $HOME/.bloodwork-cli/lib/node_modules/@polariselabs/bloodwork/. The skill is agents/bloodwork/SKILL.md and the helper is agents/setup.mjs.
 
 "$HOME/.bloodwork-cli/bin/bloodwork" --version
 
-The version should be bloodwork 0.8.1-rc.44. Install the personal skill using only the command for this client.
+The version should be bloodwork 0.9.0-alpha.1. Install the personal skill using only the command for this client.
 
 Claude Code
 node "$HOME/.bloodwork-cli/lib/node_modules/@polariselabs/bloodwork/agents/setup.mjs" claude
