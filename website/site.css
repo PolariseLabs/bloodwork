@@ -224,3 +224,8 @@ footer a:hover{color:#777}
 .method summary{justify-content:flex-start;gap:8px;padding:8px 0}
 @media(max-width:810px){.results{grid-template-columns:1fr;gap:52px}}
 @media(max-width:480px){.results table{font-size:14px}.results th span{display:none}}
+.hero{position:relative}
+.github{position:absolute;z-index:2;top:20px;right:24px;display:flex;align-items:center;gap:8px;padding:8px 14px;border-radius:22px;font-size:15px;font-weight:500;letter-spacing:-.02em;color:#ddd}
+.github:hover{color:#fff;background:#ffffff14}
+.github svg{width:18px;height:18px;fill:currentColor}
+@media(max-width:699px){.github{top:10px;right:8px;padding:8px 10px;font-size:14px}.hero-copy{padding-top:62px}}
