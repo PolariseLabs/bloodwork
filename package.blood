@@ -1,0 +1,6 @@
+Package {
+    name: "bloodwork"
+    version: "0.8.1-rc.41"
+    entry: "bloodwork.main"
+    ffi: Ffi { symbols: ["dup", "renamex_np", "rmdir", "removefileat", "clonefile", "getattrlist"] }
+}

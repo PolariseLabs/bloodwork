@@ -1,0 +1,291 @@
+namespace bloodwork
+
+// Git's v2 index stores stat data before each mode, object id and pathname.
+// Reuse only a clean source entry that still matches both the original
+// file and the clone. Never change the mode, oid, flags or any extension.
+// Unknown formats keep Git's own read-tree output and pay a normal refresh.
+priv fn indexed(a: [u8], i: u64) -> u64 {
+    std.bytes.load_u32_be(a, i).to_u64()
+}
+
+priv fn put_word(mut bytes: [u8], offset: u64, n: u64) {
+    bytes[offset] = ((n >> 24) & 255).to_u8()
+    bytes[offset + 1] = ((n >> 16) & 255).to_u8()
+    bytes[offset + 2] = ((n >> 8) & 255).to_u8()
+    bytes[offset + 3] = (n & 255).to_u8()
+}
+
+priv fn v2_header(v: [u8]) -> bool {
+    v.len() >= 32 && indexed(v, 0) == 0x44495243 && indexed(v, 4) == 2
+}
+
+priv fn matches_entry(v: [u8], at: u64, file: std.sys.Stat) -> bool {
+    file.kind == .File && (indexed(v, at + 24) & 64) == (file.mode.to_u64() & 64) && matches_stat(v, at, file)
+}
+
+priv fn matches_stat(v: [u8], at: u64, file: std.sys.Stat) -> bool {
+    if file.changed.ns <= 0 || file.modified.ns <= 0 { return false }
+    let c = file.changed.ns.to_u64()
+    let m = file.modified.ns.to_u64()
+    indexed(v, at) == c / 1000000000 && indexed(v, at + 4) == c % 1000000000 &&
+        indexed(v, at + 8) == m / 1000000000 && indexed(v, at + 12) == m % 1000000000 &&
+        indexed(v, at + 16) == (file.dev & 0xffffffff) && indexed(v, at + 20) == (file.inode & 0xffffffff) &&
+        indexed(v, at + 36) == file.len
+}
+
+// The caller compared the entire index with the validated snapshot.
+// Recheck source and destination after cloning, before trusting cached stats.
+priv fn prime_entries(src: str, dst: str, mut fresh: [u8], skip: Set<str>, restored: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at: u64 = 12
+    let n = indexed(fresh, 8)
+    if skip.len() != 0 {
+        if restored.len() != fresh.len() || !v2_header(restored) || indexed(restored, 8) != n { return false }
+        let digest = std.crypto.sha1(restored[0..restored.len() - 20])
+        for i in 0..20 { if restored[restored.len() - 20 + i] != digest[i] { return false } }
+    }
+    prime_range(src, dst, mut fresh, at, n, skip, restored)?
+}
+
+priv fn prime_range(src: str, dst: str, mut fresh: [u8], offset: u64, count: u64, skip: Set<str>, restored: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = offset
+    for _ in 0..count {
+        let length = fresh[at + 60].to_u64() * 256 + fresh[at + 61].to_u64()
+        let part = std.text.from_utf8_slice(fresh[at + 62..at + 62 + length]) catch { std.Malformed { .. } => return false }
+        let next = at + ((62 + length + 8) / 8) * 8
+        if skip.contains(part) {
+            // Accept Git's new stat fields only for the same mode, object,
+            // flags and path, with an exact match to the restored file.
+            if indexed(fresh, at + 24) != indexed(restored, at + 24) { return false }
+            for i in at + 40..next { if fresh[i] != restored[i] { return false } }
+            if !matches_entry(restored, at, std.sys.Fs.stat("$dst/$part")?) { return false }
+            for i in at..at + 40 { fresh[i] = restored[i] }
+            at = next
+            continue
+        }
+        let a = std.sys.Fs.stat("$src/$part")?
+        let b = std.sys.Fs.stat("$dst/$part")?
+        if !matches_entry(fresh, at, a) || b.kind != .File || a.len != b.len || a.mode != b.mode ||
+            a.modified.ns != b.modified.ns || b.changed.ns <= 0 { return false }
+        let t = b.changed.ns.to_u64()
+        put_word(mut fresh, at, t / 1000000000)
+        put_word(mut fresh, at + 4, t % 1000000000)
+        put_word(mut fresh, at + 16, b.dev)
+        put_word(mut fresh, at + 20, b.inode)
+        at = next
+    }
+    true
+}
+
+// Only accept the ordinary v2 format with a valid cache-tree root equal
+// to HEAD^{tree}. An invalidated cache tree, flags, links, unknown extensions,
+// stale stat data or a split index all go through Git's full status/read-tree.
+priv fn clean_index(base: Repository, mut tracked: Set<str>) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if base.head.len() != 40 { return [] }
+    let index_time = std.sys.Fs.stat("${base.root}/.git/index")?.modified.ns
+    let raw = std.sys.Fs.read("${base.root}/.git/index")?
+    let restore = Vec.new<str>()
+    if !scan_index(base, raw.view_of(), index_time, mut tracked, mut restore, false)? { return [] }
+    raw
+}
+
+priv fn scan_index(base: Repository, v: [u8], index_time: i64, mut tracked: Set<str>, mut restore: Vec<str>, repair: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !v2_header(v) { return false }
+    let at: u64 = 12
+    let n = indexed(v, 8)
+    for _ in 0..n {
+        if at + 84 > v.len() { return false }
+        let length = v[at + 60].to_u64() * 256 + v[at + 61].to_u64()
+        if length == 0 || length >= 4095 { return false }
+        let end = at + 62 + length
+        let next = at + ((62 + length + 8) / 8) * 8
+        if next + 20 > v.len() || v[end] != 0 { return false }
+        let mode = indexed(v, at + 24)
+        if mode != 0x81a4 && mode != 0x81ed { return false }
+        let part = std.text.from_utf8_slice(v[at + 62..end]) catch { std.Malformed { .. } => return false }
+        if part.starts_with("/") || part.split("/").contains("..") { return false }
+        let _ = tracked.insert(part.clone())
+        let parent = std.path.parent(part) ?? ""
+        while !parent.is_empty() && parent != "." {
+            if tracked.contains(parent) { break }
+            let _ = tracked.insert(parent.clone())
+            parent = std.path.parent(parent) ?? ""
+        }
+        let file = std.sys.Fs.stat("${base.root}/$part") catch {
+            std.sys.IoError { kind: .NotFound, .. } => {
+                if !repair || (restore.len() + 1) * 4 > n { return false }
+                restore.push(part.clone())
+                at = next
+                continue
+            },
+            e => fail e,
+        }
+        // Leave racily clean entries to Git's own content check.
+        if file.modified.ns >= index_time || !matches_entry(v, at, file) {
+            if !repair || file.kind != .File || (restore.len() + 1) * 4 > n { return false }
+            restore.push(part.clone())
+        }
+        at = next
+    }
+    if at + 49 > v.len() || indexed(v, at) != 0x54524545 || at + 28 + indexed(v, at + 4) != v.len() { return false }
+    let prefix = std.bytes.of_str("\x00$n ")
+    at += 8
+    if at + prefix.len() + 42 > v.len() { return false }
+    for b in prefix { if v[at] != b { return false }; at += 1 }
+    let start = at
+    while at + 41 < v.len() && v[at] >= 48 && v[at] <= 57 { at += 1 }
+    if start == at || v[at] != 10 { return false }
+    let oid = std.bytes.Bytes.new()
+    for i in 1..21 { oid.push_hex(v[at + i].to_u64(), 2, .Lower) }
+    let text = oid.to_str() catch { std.Malformed { .. } => return false }
+    if text != base.tree { return false }
+    let digest = std.crypto.sha1(v[0..v.len() - 20])
+    for i in 0..20 { if v[v.len() - 20 + i] != digest[i] { return false } }
+    true
+}
+
+// Match Git's two registration formats exactly. Relative references
+// here are between sibling directories, never arbitrary paths from .git.
+priv fn registered_admin(repo: str, root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.stat(root)?.kind != .Dir { return "" }
+    let marker = read_marker("$root/.git")?
+    let prefix = "gitdir: $repo/.git/worktrees/"
+    let backlink = "$root/.git\n"
+    if !marker.starts_with(prefix) {
+        let parent = std.path.parent(repo) ?? ""
+        if parent.is_empty() || parent == "/" || !root.starts_with("${home_for(repo)}/") { return "" }
+        let suffix = root[parent.len() + 1..root.len()].clone()
+        let depth = suffix.split("/").len()
+        let relative = if depth == 3 && suffix.ends_with("/project") { "../../.." }
+            else if depth == 4 && suffix.ends_with("/fs/project") { "../../../.." }
+            else { return "" }
+        prefix = "gitdir: $relative/${repo[parent.len() + 1..repo.len()]}/.git/worktrees/"
+        backlink = "../../../../$suffix/.git\n"
+    }
+    if !marker.starts_with(prefix) || !marker.ends_with("\n") || marker.len() <= prefix.len() + 1 { return "" }
+    let id = marker[prefix.len()..marker.len() - 1]
+    if id.contains("/") || id.contains("\n") || id != id.trim() || id == "." || id == ".." { return "" }
+    let admin = "$repo/.git/worktrees/$id"
+    if std.sys.Fs.stat("$repo/.git/worktrees")?.kind != .Dir || std.sys.Fs.stat(admin)?.kind != .Dir || read_marker("$admin/commondir")? != "../..\n" ||
+        read_marker("$admin/gitdir")? != backlink { return "" }
+    admin
+}
+
+priv fn worktree_admin(repo: str, root: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let admin = registered_admin(repo, root)?
+    if admin.is_empty() || read_marker("$admin/HEAD")? != "ref: refs/heads/$name\n" { return "" }
+    admin
+}
+
+// A new --no-checkout registration starts without an index. An
+// existing one may contain work staged before setup finished. Never
+// interpret its presence as a reason to fall back to read-tree.
+priv fn empty_index(admin: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if admin.is_empty() { fail invalid("unverified worktree registration") }
+    if present(admin, "index")? || present(admin, "index.lock")? {
+        fail invalid("index or index lock already present at $admin. Inspect the worktree before recovery.")
+    }
+}
+
+// Have Git build its normal index beside the final path. Git still
+// takes index.lock. Publish without replacement even if another writer
+// created the real index while Git was running.
+priv fn initial_index(base: Repository, root: str, admin: str, head: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    empty_index(admin)?
+    let temporary = "$admin/bloodwork-index-${std.sys.Process.pid()}"
+    let reservation = std.sys.Fs.open(temporary, .CreateNew)?
+    std.sys.Fs.close_quiet(move reservation)
+    errdefer std.sys.Fs.remove(temporary) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodwork: inspect $temporary") }
+    let _ = git_with(base.program, root, ["read-tree", "--index-output=$temporary", head.clone()])?
+    let info = std.sys.Fs.stat(temporary)?
+    if info.kind != .File || info.len == 0 { fail invalid(temporary) }
+    empty_index(admin)?
+    publish_entry(temporary, "$admin/index")?
+}
+
+// Take a private snapshot before Git registration. A writer can edit a
+// clone and restore its mtime while worktree add is running. Never prime
+// the index with that later file's ctime.
+//
+// Split the already validated index on entry boundaries. Every reader
+// gets a private slice, so no task writes to the source index buffer.
+priv fn clone_range(repo: str, dst: str, entries: [u8], count: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = entries.to_vec()
+    if !prime_range(repo, dst, mut data.slice_mut(0, entries.len()), 0, count, Set.new<str>(), [])? { return [] }
+    data
+}
+
+priv fn stage_index(base: Repository, slot: str, original: Vec<u8>) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
+    if original.is_empty() { return [] }
+    let n = indexed(original.view_of(), 8)
+    let dst = "$slot/files"
+    if n < 256 {
+        let fresh = original.clone()
+        let size = fresh.len()
+        if !prime_entries(base.root, dst, mut fresh.slice_mut(0, size), Set.new<str>(), [])? { return [] }
+        return fresh
+    }
+    let boundaries = Vec.new<u64>()
+    let at: u64 = 12
+    for i in 0..4 {
+        boundaries.push(at)
+        for _ in i * n / 4..(i + 1) * n / 4 {
+            let length = original[at + 60].to_u64() * 256 + original[at + 61].to_u64()
+            at += ((62 + length + 8) / 8) * 8
+        }
+    }
+    boundaries.push(at)
+    let groups = std.tasks.run_workers(4) { i =>
+        try clone_range(base.root, dst, original[boundaries[i]..boundaries[i + 1]], (i + 1) * n / 4 - i * n / 4)
+    }
+    if groups.len() != 4 { return [] }
+    let fresh = std.bytes.Bytes.with_capacity(original.len())
+    fresh.push_bytes(original[0..12])
+    for i in 0..4 {
+        let group = match groups[i] { .Ok(bytes) => bytes, .Err(e) => fail e.clone() }
+        if group.len() != boundaries[i + 1] - boundaries[i] { return [] }
+        fresh.push_bytes(group.view_of())
+    }
+    fresh.push_bytes(original[at..original.len()])
+    std.bytes.Bytes.into_vec(move fresh)
+}
+
+// A rename changes ctime on APFS for files directly under the root.
+// Only refresh that field, and only for the same file after publication.
+// Nested entries keep their original timestamps.
+priv fn moved_entries(root: str, mut fresh: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at: u64 = 12
+    for _ in 0..indexed(fresh, 8) {
+        let length = fresh[at + 60].to_u64() * 256 + fresh[at + 61].to_u64()
+        let part = std.text.from_utf8_slice(fresh[at + 62..at + 62 + length]) catch { std.Malformed { .. } => return false }
+        if !part.contains("/") {
+            let file = std.sys.Fs.stat("$root/$part")?
+            if file.changed.ns <= 0 { return false }
+            let t = file.changed.ns.to_u64()
+            put_word(mut fresh, at, t / 1000000000)
+            put_word(mut fresh, at + 4, t % 1000000000)
+            if !matches_entry(fresh, at, file) { return false }
+        }
+        at += ((62 + length + 8) / 8) * 8
+    }
+    true
+}
+
+priv fn seed_index(base: Repository, root: str, name: str, move fresh: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let repo = base.root
+    if fresh.is_empty() { return false }
+    let admin = worktree_admin(repo, root, name)?
+    if admin.is_empty() { return false }
+    let path = "$admin/index"
+    if std.sys.Fs.exists(path)? { return false }
+    let size = fresh.len()
+    if !moved_entries(root, mut fresh.slice_mut(0, size))? { return false }
+    let file = "$path.lock"
+    let fd = std.sys.Fs.open(file, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer std.sys.Fs.remove(file) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodwork: check the new workspace index lock") }
+    std.sys.Fs.write_all(fd, fresh[0..size - 20])?
+    let digest = std.crypto.sha1(fresh[0..size - 20])
+    std.sys.Fs.write_all(fd, digest[0..20])?
+    publish_entry(file, path)?
+    true
+}

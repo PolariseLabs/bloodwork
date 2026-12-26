@@ -1,0 +1,370 @@
+namespace bloodwork
+
+test "siblings keep private edits and do not inherit Git state" {
+    provide { std.sys.Host, Darwin } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = t.join("src")?
+        let a = t.join("agent one")?
+        let b = t.join("agent two")?
+        std.sys.Fs.make_dir_all("$src/lib")?
+        std.sys.write_text("$src/lib/file", "base")?
+        std.sys.write_text("$src/.git", "gitdir: elsewhere")?
+        std.sys.Fs.symlink("lib/file", "$src/link")?
+        fork_tree(src, a)?
+        fork_tree(src, b)?
+        assert !(std.sys.Fs.exists("$a/.git")?)
+        assert std.sys.Fs.read_link("$a/link")? == "lib/file"
+        std.sys.write_text("$a/lib/file", "changed")?
+        assert std.sys.Fs.read_text("$a/link")? == "changed"
+        assert std.sys.Fs.read_text("$b/lib/file")? == "base"
+        assert std.sys.Fs.read_text("$src/lib/file")? == "base"
+    }
+}
+
+test "refuse an existing destination and preserve its files" {
+    provide { std.sys.Host, Darwin } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = t.join("src")?
+        let dst = t.join("dst")?
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.make_dir_all(dst)?
+        std.sys.write_text("$dst/keep", "original")?
+        let result = try fork_tree(src, dst)
+        assert result.is_err()
+        assert std.sys.Fs.read_text("$dst/keep")? == "original"
+    }
+}
+
+test "refuse recursive forks and clean up after an external link" {
+    provide { std.sys.Host, Darwin } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = t.join("src")?
+        let dst = t.join("dst")?
+        std.sys.Fs.make_dir_all(src)?
+        let nested = try fork_tree(src, "$src/nested")
+        assert nested.is_err()
+        assert !(std.sys.Fs.exists("$src/nested")?)
+        std.sys.write_text(t.join("outside")?, "keep")?
+        std.sys.Fs.symlink("../outside", "$src/escape")?
+        let external = try fork_tree(src, dst)
+        assert external.is_err()
+        assert !(std.sys.Fs.exists(dst)?)
+        assert std.sys.Fs.read_text(t.join("outside")?)? == "keep"
+    }
+}
+
+test "handoff detects conflicts before writing and replays independent files" {
+    provide { std.sys.Host, Darwin } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = t.join("base")?
+        let live = t.join("agent")?
+        let out = t.join("changes")?
+        let target = t.join("target")?
+        std.sys.Fs.make_dir_all(base)?
+        std.sys.write_text("$base/file", "A")?
+        std.sys.write_text("$base/gone", "remove me")?
+        fork_tree(base, live)?
+        fork_tree(base, target)?
+        std.sys.write_text("$live/file", "B")?
+        std.sys.Fs.remove("$live/gone")?
+        std.sys.Fs.make_dir_all("$live/nested")?
+        std.sys.Fs.write("$live/nested/added", [0, 255])?
+        std.sys.Fs.make_dir_all("$live/node_modules")?
+        std.sys.write_text("$live/node_modules/ignore", "cache")?
+        std.sys.write_text("$live/.env.local", "private")?
+        save_selected(base, live, out, [])?
+        assert !(std.sys.Fs.exists("$out/after/.env.local")?)
+        assert !(std.sys.Fs.exists("$out/after/node_modules")?)
+        replay(out, target, .{ apply: false, merge: false })?
+        assert std.sys.Fs.read_text("$target/file")? == "A"
+        std.sys.write_text("$target/gone", "someone else")?
+        let conflict = try replay(out, target, .{ apply: true, merge: false })
+        assert conflict.is_err()
+        assert std.sys.Fs.read_text("$target/file")? == "A"
+        assert !(std.sys.Fs.exists("$target/nested")?)
+        std.sys.write_text("$target/gone", "remove me")?
+        std.sys.write_text("$target/other", "independent")?
+        replay(out, target, .{ apply: true, merge: false })?
+        assert std.sys.Fs.read_text("$target/file")? == "B"
+        assert std.sys.Fs.read_text("$target/other")? == "independent"
+        assert !(std.sys.Fs.exists("$target/gone")?)
+        assert std.sys.Fs.read("$target/nested/added")? == [0, 255]
+    }
+}
+
+test "refuse a symlink ancestor during handoff" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = t.join("base")?
+        let live = t.join("live")?
+        let out = t.join("changes")?
+        let target = t.join("target")?
+        std.sys.Fs.make_dir_all(base)?
+        std.sys.Fs.make_dir_all("$live/sub")?
+        std.sys.write_text("$live/sub/file", "hello")?
+        std.sys.Fs.make_dir_all(target)?
+        std.sys.Fs.symlink("../base", "$target/sub")?
+        save_selected(base, live, out, [])?
+        let result = try replay(out, target, .{ apply: true, merge: false })
+        assert result.is_err()
+        assert !(std.sys.Fs.exists("$base/file")?)
+    }
+}
+
+test "select changes for separate reviews and reject paths outside the session" {
+    provide { std.sys.Host, Darwin } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = t.join("base")?
+        let live = t.join("live")?
+        let out = t.join("bundle")?
+        std.sys.Fs.make_dir_all("$base/lib")?
+        std.sys.write_text("$base/lib/api", "old")?
+        std.sys.write_text("$base/other", "old")?
+        fork_tree(base, live)?
+        std.sys.write_text("$live/lib/api", "new")?
+        std.sys.write_text("$live/other", "unrelated")?
+        std.sys.write_text("$live/new", "included")?
+        let traversal = try save_selected(base, live, out, ["../base/other"])
+        assert traversal.is_err()
+        let hidden = try save_selected(base, live, out, [".GiT/config"])
+        assert hidden.is_err()
+        let missing = try save_selected(base, live, out, ["missing"])
+        assert missing.is_err()
+        save_selected(base, live, out, ["lib/api", "new"])?
+        replay(out, base, .{ apply: true, merge: false })?
+        assert std.sys.Fs.read_text("$base/lib/api")? == "new"
+        assert std.sys.Fs.read_text("$base/new")? == "included"
+        assert std.sys.Fs.read_text("$base/other")? == "old"
+    }
+}
+
+test "bulk cloning validates links and filters local configuration" {
+    provide { std.sys.Host, Darwin } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = t.join("src")?
+        let dst = t.join("dst")?
+        std.sys.Fs.make_dir_all("$src/node_modules")?
+        std.sys.write_text("$src/.env.local", "secret")?
+        std.sys.write_text("$src/node_modules/.npmrc", "secret")?
+        std.sys.write_text("$src/node_modules/file", "data")?
+        fork_tree(src, dst)?
+        assert !(std.sys.Fs.exists("$dst/.env.local")?)
+        assert !(std.sys.Fs.exists("$dst/node_modules/.npmrc")?)
+        assert std.sys.Fs.read_text("$dst/node_modules/file")? == "data"
+        std.sys.Fs.remove("$src/node_modules/.npmrc")?
+        std.sys.Fs.symlink("../../dst", "$src/node_modules/escape")?
+        let result = try fork_tree(src, t.join("unsafe")?)
+        assert result.is_err()
+    }
+}
+
+test "opt-in merging combines separate lines but rejects overlap without publishing anything" {
+    provide { std.sys.Host, Darwin } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = t.join("base")?
+        let live = t.join("live")?
+        let other = t.join("other")?
+        let out = t.join("review")?
+        std.sys.Fs.make_dir_all(base)?
+        std.sys.write_text("$base/file", "one\ntwo\nthree\nfour\n")?
+        fork_tree(base, live)?
+        fork_tree(base, other)?
+        std.sys.write_text("$live/file", "first\ntwo\nthree\nfour\n")?
+        std.sys.write_text("$live/related", "new")?
+        save_selected(base, live, out, [])?
+        std.sys.write_text("$other/file", "overlap\ntwo\nthree\nfour\n")?
+        let overlap = try replay(out, other, .{ apply: true, merge: true })
+        assert overlap.is_err()
+        assert !(std.sys.Fs.exists("$other/related")?)
+        assert std.sys.Fs.read_text("$other/file")? == "overlap\ntwo\nthree\nfour\n"
+        std.sys.write_text("$other/file", "one\ntwo\nthree\nlast\n")?
+        let strict = try replay(out, other, .{ apply: true, merge: false })
+        assert strict.is_err()
+        replay(out, other, .{ apply: false, merge: true })?
+        assert std.sys.Fs.read_text("$other/file")? == "one\ntwo\nthree\nlast\n"
+        replay(out, other, .{ apply: true, merge: true })?
+        assert std.sys.Fs.read_text("$other/file")? == "first\ntwo\nthree\nlast\n"
+        assert std.sys.Fs.read_text("$other/related")? == "new"
+    }
+}
+
+test "ordinary sessions isolate the local index and ignore remotes and hooks" {
+    provide { std.sys.Host, Darwin } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = t.join("src")?
+        let store = t.join("store")?
+        std.sys.Fs.make_dir_all("$src/.git/objects/info")?
+        std.sys.Fs.make_dir_all("$src/.git/refs/heads")?
+        std.sys.Fs.make_dir_all("$src/.git/hooks")?
+        std.sys.Fs.make_dir_all(store)?
+        std.sys.write_text("$src/.git/HEAD", "ref: refs/heads/main")?
+        std.sys.write_text("$src/.git/index", "index")?
+        std.sys.write_text("$src/.git/config", "private")?
+        std.sys.write_text("$src/.git/refs/heads/main", "tip")?
+        materialize(src, store, "agent", true)?
+        let db = "$store/agent/project/.git"
+        assert !std.sys.Fs.exists("$db/hooks")?
+        assert !std.sys.Fs.exists("$db/config")?
+        assert !std.sys.Fs.exists("$store/agent/origin/.git")?
+        assert std.sys.Fs.read_text("$db/refs/heads/main")? == "tip"
+        std.sys.write_text("$db/index", "changed")?
+        assert std.sys.Fs.read_text("$src/.git/index")? == "index"
+        std.sys.write_text("$src/.git/objects/info/alternates", "elsewhere")?
+        let result = try materialize(src, store, "unsafe", true)
+        assert result.is_err()
+        assert !std.sys.Fs.exists("$store/unsafe")?
+        assert !std.sys.Fs.exists("$store/.creating-unsafe")?
+    }
+}
+
+test "cool previews caches and preserves products, application data and dependencies" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.join("app")?
+        let next = "$root/sub/.next"
+        std.sys.Fs.make_dir_all("$next/cache/turbopack")?
+        std.sys.Fs.make_dir_all("$root/.turbo/cache")?
+        std.sys.Fs.make_dir_all("$root/node_modules/lib/.turbo/cache")?
+        std.sys.write_text("$next/cache/turbopack/db", "cache")?
+        std.sys.write_text("$next/cache/data", "keep")?
+        std.sys.write_text("$next/BUILD_ID", "ok")?
+        std.sys.write_text("$root/.turbo/cache/task", "cache")?
+        cool(root, false)?
+        assert std.sys.Fs.exists("$next/cache/turbopack/db")?
+        assert std.sys.Fs.exists("$root/.turbo/cache/task")?
+        std.sys.Fs.symlink("../../sub", "$root/.turbo/cache/link")?
+        let unsafe = try cool(root, true)
+        assert unsafe.is_err()
+        assert std.sys.Fs.exists("$next/cache/turbopack/db")?
+        std.sys.Fs.remove("$root/.turbo/cache/link")?
+        cool(root, true)?
+        assert !std.sys.Fs.exists("$next/cache/turbopack")?
+        assert !std.sys.Fs.exists("$root/.turbo/cache")?
+        assert std.sys.Fs.exists("$root/node_modules/lib/.turbo/cache")?
+        assert std.sys.Fs.read_text("$next/cache/data")? == "keep"
+        assert std.sys.Fs.read_text("$next/BUILD_ID")? == "ok"
+    }
+}
+
+test "only full installs take ownership" {
+    let args: Vec<str> = ["run", "src", "store", "task", "--", "npm", "ci", "--offline"]
+    assert full_install("npm", args)
+    assert !full_install("bun", args)
+    assert full_install("pnpm", ["run", "s", "d", "n", "--", "pnpm", "install", "--frozen-lockfile"])
+    for flag in ["--dry-run", "--lockfile-only", "--package-lock-only", "--cwd", "--help"] {
+        assert !full_install("bun", ["run", "s", "d", "n", "--", "bun", "install", flag.clone()])
+    }
+}
+
+test "link paths cannot leave the project even when they reenter it" {
+    assert contained_link("src/alias", "../lib")
+    assert !contained_link("alias", "../project/lib")
+    assert !contained_link("src/alias", "/lib")
+    assert !contained_link("src/alias", "../../lib")
+}
+
+test "flat project selection ignores scripts and excludes workspaces" {
+    assert single_project(std.bytes.of_str(r#"{"name":"demo"}"#).view_of())?
+    assert single_project(std.bytes.of_str(r#"{"scripts":{"build":"custom","postbuild":"node check.js"}}"#).view_of())?
+    assert !(single_project(std.bytes.of_str(r#"{"workspaces":["packages/*"]}"#).view_of())?)
+    assert !(single_project(std.bytes.of_str(r#"{"workspaces":{"packages":[]}}"#).view_of())?)
+}
+
+test "warm and tree options end at the view command delimiter" {
+    assert view_start(["view", "a", "--", "--warm"]) == 3
+    assert view_start(["view", "a", "--warm", "--", "cmd"]) == 4
+    assert view_start(["view", "a", "--warm", "--tree", "--", "cmd"]) == 5
+    assert view_start(["view", "a", "--tree", "--warm", "--", "cmd"]) == 5
+    assert view_start(["view", "a", "--warm", "--warm", "--", "cmd"]) == 0
+    assert view_start(["view", "a", "--warm", "--"]) == 0
+    assert view_start(["view", "a", "--typo", "--", "cmd"]) == 0
+}
+
+test "linked names map to one case-safe component and back" {
+    for name in ["task-7", "feature/ABC-123", "Client.v2/fix_1", "a/B/C", "v1.2", "release/a-1"] {
+        let key = workspace_key(name)
+        assert !key.is_empty() && !key.contains("/") && !key.contains(".")
+        assert std.text.ascii_lower_str(key) == key
+        assert workspace_name(key) == name
+    }
+    assert workspace_key("task-7") == "task-7"
+    assert workspace_key("a/B") != workspace_key("a/b")
+    assert workspace_key("a/b") != workspace_key("a-b")
+    assert workspace_key("a.b") != workspace_key("a/b")
+    for name in ["", "base", "HEAD", "-x", "/x", "x/", "x//y", "../x", "x/.git", "x/..", "x..y",
+                 "x/y.", "a.lock/b", "x.Lock", "a+b", "a b", "x@{1}", "a:b", "a~b", "x\\y"] {
+        assert workspace_key(name).is_empty()
+    }
+    for key in ["+1abc", "abc+1", "abc+", "a+3b", "aa.bb", "abc/B", "ABC", "abc+1+1b", ".interrupted-1"] {
+        assert workspace_name(key).is_empty()
+    }
+}
+
+test "only an unbroken chain of verified package directories skips link resolution" {
+    let dirs = package_lookup(["node_modules", "node_modules/scope", "node_modules/scope/nested", "node_modules/other"])
+    let parent = "node_modules/scope/nested"
+    assert directory_target(parent, "../../other", dirs)
+    assert directory_target(parent, ".././nested//", dirs)
+    assert !directory_target(parent, "../../../node_modules/other", dirs)
+    assert !directory_target(parent, "../../junction/../other", dirs)
+    assert !directory_target(parent, "../../Other", dirs)
+    assert !directory_target(parent, "", dirs)
+    assert !directory_target(parent, "/node_modules/other", dirs)
+}
+
+test "column cache preserves directory identity and rejects invalid lengths" {
+    let rows = std.bytes.Bytes.new()
+    for path in ["", "/one", "/one/scope", "/two/path with spaces"] {
+        rows.push_u64_le(path.len())
+        rows.push_str(path)
+        rows.push_u64_le(15)
+        rows.push_u64_le(path.len())
+        rows.push_u64_le(std.u64.MAX)
+        rows.push_u64_le(path.len() + 42)
+    }
+    rows.push_u64_le(379)
+    let data = layout_columns(rows.view_of())
+    let decoded = layout_rows(data.view_of())
+    assert decoded == std.bytes.Bytes.into_vec(move rows)
+    let broken = std.bytes.Bytes.into_vec(move data)
+    for n in 0..broken.len() { assert layout_rows(broken.view_of()[0..n]).is_empty() }
+    for i in 16..24 { broken[i] = 255 }
+    assert layout_rows(broken.view_of()).is_empty()
+    for i in 8..16 { broken[i] = 255 }
+    assert layout_rows(broken.view_of()).is_empty()
+}
+
+test "both clone workers must succeed before publishing package fragments" {
+    provide { std.sys.Host, Darwin, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = t.join("src")?
+        std.sys.Fs.make_dir_all("$src/node_modules")?
+        let pieces = Vec.new<str>()
+        for i in 0..49 {
+            let rel = "node_modules/part$i"
+            std.sys.write_text("$src/$rel", "value$i")?
+            pieces.push(move rel)
+        }
+        for blocked in 47..49 {
+            let dst = t.join("stage$blocked")?
+            std.sys.Fs.make_dir_all("$dst/node_modules")?
+            let collision = "$dst/node_modules/part$blocked"
+            std.sys.write_text(collision, "private")?
+            let result = try assemble_packages(src, dst, pieces)
+            assert result.is_err()
+            assert std.sys.Fs.read_text(collision)? == "private"
+            assert std.sys.Fs.read_text("$src/node_modules/part$blocked")? == "value$blocked"
+        }
+    }
+}

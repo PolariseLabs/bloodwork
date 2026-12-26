@@ -1,0 +1,777 @@
+namespace bloodwork
+
+priv fn git(root: str, move args: Vec<str>) -> str needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    git_with("git", root, move args)?
+}
+
+// macOS's /usr/bin/git is a developer-tool dispatcher. Resolve it once,
+// keeping custom PATH entries and the caller's command environment intact.
+priv fn git_program() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !(std.sys.which("git", .BinaryOnly) is .Some("/usr/bin/git")) { return "git" }
+    // The system selection link avoids another process in a simultaneous
+    // launch. Respect explicit toolchain overrides and nonstandard layouts.
+    if std.sys.Env.var("DEVELOPER_DIR") is .None && std.sys.Env.var("TOOLCHAINS") is .None {
+        let selected = "/var/db/xcode_select_link/usr/bin/git"
+        if std.sys.Fs.exists(selected) catch { std.sys.IoError { .. } => false } {
+            let path = std.sys.Fs.resolve(selected) catch { std.sys.IoError { .. } => return "git" }
+            if path.starts_with("/Applications/") || path.starts_with("/Library/Developer/") { return path.clone() }
+        }
+    }
+    let cmd = std.sys.command("/usr/bin/xcrun")
+    cmd.args = ["--find", "git"]
+    cmd.timeout_ns = 10000000000
+    let result = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "git" }
+    let path = result.stdout.trim()
+    if result.status is .Code { code: 0 } && path.starts_with("/") && path.ends_with("/git") && !path.contains("\n") { return path.clone() }
+    "git"
+}
+
+priv fn git_with(program: str, root: str, move args: Vec<str>) -> str needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = ["-C", root.clone()]
+    // A read-only status refresh otherwise briefly takes the source index
+    // lock, making concurrent launches mistake siblings for a Git writer.
+    if args.len() > 0 && args[0] == "status" { cmd.args.push("--no-optional-locks") }
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.timeout_ns = 180000000000
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 0 }) {
+        std.sys.Stdio.eprintln(result.stderr)
+        fail invalid(root)
+    }
+    result.stdout
+}
+
+priv struct Repository {
+    root: str,
+    head: str,
+    program: str,
+    tree: str = "",
+    target: str = "",
+    target_tree: str = "",
+    can_clone: bool = false,
+    serial_add: bool = true,
+}
+
+priv struct BranchHint {
+    name: str = "",
+    tip: str = "",
+}
+
+// A direct local ref is a hint only. Git must resolve the exact commit
+// before staging, and the registration guard still checks the namespace.
+priv fn branch_hint(repo: str, name: str) -> BranchHint needs { std.sys.Fs } fails { std.sys.IoError } {
+    if name.starts_with("-") || workspace_key(name).is_empty() { return BranchHint {} }
+    let db = "$repo/.git"
+    if present(db, "commondir")? || present(db, "reftable")? { return BranchHint {} }
+    let path = "refs/heads/$name"
+    if present(db, path)? {
+        // A lookup alone can match a differently cased name on APFS.
+        let parent = "$db/refs/heads"
+        for part in name.split("/") {
+            let exact = for entry in std.sys.Fs.list(parent)? {
+                if entry.name == part { break true }
+            } else { false }
+            if !exact { return BranchHint {} }
+            parent = "$parent/$part"
+        }
+        return BranchHint { name: name.clone(), tip: direct_tip(db, name, Map.new<str, str>())? }
+    }
+    // Only the requested entry is useful here. Under the registration
+    // lock we still inspect the complete namespace for conflicts.
+    let file = "$db/packed-refs"
+    if !present(db, "packed-refs")? || std.sys.Fs.stat(file)?.len > 1048576 { return BranchHint {} }
+    let data = read_marker(file)?
+    let at = data.find(" $path\n") catch { std.NotFound => return BranchHint {} }
+    let bytes = std.bytes.of_str(data)
+    for width in [40u64, 64] {
+        if at > width && bytes[at - width - 1] == 10 {
+            let tip = verified_oid(std.bytes.of_str(data[at - width..at]))?
+            return BranchHint { name: name.clone(), tip: tip.clone() }
+        }
+    }
+    BranchHint {}
+}
+
+priv fn git_root(src: str, program: str, need_head: bool, selected: bool, hint: BranchHint) -> Repository needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if src == "/" || std.sys.Fs.stat("$src/.git")?.kind != .Dir { fail invalid(src) }
+    if !need_head {
+        if git_with(program, src, ["rev-parse", "--show-toplevel"])? != "$src\n" { fail invalid(src) }
+        return Repository { root: src.clone(), program: program.clone(), head: "" }
+    }
+    // Resolve the target before HEAD, which may be unborn. Derive
+    // the tree from the pinned ID so moving the branch during lookup
+    // can never pair an earlier commit with a newer tree.
+    let args: Vec<str> = ["rev-parse", "--show-toplevel"]
+    if selected { args.push("--revs-only") }
+    if !hint.tip.is_empty() {
+        args.push("refs/heads/${hint.name}")
+        args.push("${hint.tip}^{commit}")
+        args.push("${hint.tip}^{tree}")
+    }
+    args.push("HEAD")
+    args.push("HEAD^{tree}")
+    if !selected { args.push("--") }
+    let result = git_with(program, src, move args)?
+    if !result.starts_with("$src\n") { fail invalid(src) }
+    let refs = result[src.len() + 1..result.len()].clone().split("\n")
+    let base = Repository { root: src.clone(), program: program.clone(), head: "" }
+    let start: u64 = 0
+    if !hint.tip.is_empty() {
+        if refs.len() < 4 || refs[0] != hint.tip || refs[1] != hint.tip { fail invalid("branch changed during lookup, retry") }
+        base.target = hint.tip.clone()
+        base.target_tree = verified_oid(std.bytes.of_str(refs[2]))?
+        start = 3
+    }
+    if selected && refs.len() == start + 1 && refs[start].is_empty() {
+        // A clipped reply must not hide the source history from review.
+        // Confirm the source really is on an unborn local branch.
+        let local = git_with(program, src, ["symbolic-ref", "HEAD"])?.trim()
+        if !local.starts_with("refs/heads/") { fail invalid(src) }
+        let cmd = std.sys.command(program)
+        cmd.args = ["-C", src.clone(), "show-ref", "--verify", "--quiet", local.clone()]
+        cmd.timeout_ns = 30000000000
+        let check = std.sys.Process.run_status(cmd)?
+        if check.status is .Code { code: 1 } && check.stdout.is_empty() && check.stderr.is_empty() { return base }
+        fail invalid("could not verify source HEAD")
+    }
+    if selected && refs.len() != start + 3 { fail invalid(src) }
+    if !selected && (refs.len() != 4 || refs[2] != "--") { fail invalid(src) }
+    if !refs[refs.len() - 1].is_empty() { fail invalid(src) }
+    base.head = verified_oid(std.bytes.of_str(refs[start]))?
+    base.tree = verified_oid(std.bytes.of_str(refs[start + 1]))?
+    base
+}
+
+priv fn same_head(base: Repository) -> bool needs { std.sys.Fs } {
+    let db = "${base.root}/.git"
+    let head = read_marker("$db/HEAD") catch { std.sys.IoError { .. } => return false }
+    if head == "${base.head}\n" { return true }
+    let prefix = "ref: refs/heads/"
+    if !head.starts_with(prefix) || !head.ends_with("\n") { return false }
+    let local = head[prefix.len()..head.len() - 1].clone()
+    matches_tip(db, local, base.head) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn home_for(src: str) -> str {
+    let parts = src.split("/")
+    let parent = std.path.parent(src) ?? "/"
+    std.path.join(parent, ".${parts[parts.len() - 1]}.bloodwork")
+}
+
+priv fn clean_git(src: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if !git(src, ["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"])?.is_empty() {
+        std.sys.Stdio.eprintln("bloodwork: tracked changes present. Use a clean base for a linked workspace.")
+        fail invalid(src)
+    }
+}
+
+priv fn read_marker(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.stat(path)?.kind != .File { fail invalid(path) }
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail invalid(path),
+        e => fail e,
+    }
+}
+
+priv fn check_owner(repo: str, root: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if registered_admin(repo, root)?.is_empty() ||
+        git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"])? != "$repo/.git\n$root\n" {
+        fail invalid(root)
+    }
+}
+
+priv fn check_branch(repo: str, root: str, name: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    verify_branch(Repository { root: repo.clone(), program: "git", head: "" }, root, name)?
+}
+
+priv fn verify_branch(base: Repository, root: str, name: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let repo = base.root
+    if registered_admin(repo, root)?.is_empty() { fail invalid("unverified worktree registration at $root") }
+    if git_with(base.program, root, ["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel", "--symbolic-full-name", "--verify", "HEAD"])? != "$repo/.git\n$root\nrefs/heads/$name\n" {
+        fail invalid("workspace no longer belongs to this repository and branch: $name")
+    }
+}
+
+// The normal status display can be configured to hide untracked files.
+// Never let a display preference or special index flag certify a clean
+// workspace. Ignored dependencies remain usable in the agent checkout.
+priv fn merge_ready(root: str, admin: str, source: bool, oid_bytes: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let untracked = if source { "--untracked-files=no" } else { "--untracked-files=normal" }
+    if !git(root, ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.filemode=true", "status", "--porcelain", untracked, "--ignore-submodules=none"])?.is_empty() {
+        if source { fail invalid("tracked changes in the main checkout. Commit or move them before merging.") }
+        fail invalid("Commit or move all workspace changes before merging.")
+    }
+    for entry in git(root, ["--no-optional-locks", "-c", "core.fsmonitor=false", "ls-files", "-v", "--stage", "-z"])?.split("\x00") {
+        if !entry.is_empty() && (!entry.starts_with("H ") || entry.starts_with("H 160000 ")) {
+            fail invalid("special index flags or submodule at $root. Inspect git ls-files -v before merging.")
+        }
+    }
+    if !exact_files(root, admin, oid_bytes)? && !compare_contents(root, admin, Comparison {})? {
+        fail invalid("could not verify tracked files against HEAD at $root. Inspect edits and line endings before merging manually with Git")
+    }
+}
+
+// Git can disable --ff-only after option parsing for strategies such
+// as ours or subtree. Refuse custom strategies before invoking merge.
+// Do not override the whole options string: it may require signatures.
+priv fn merge_defaults(repo: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let strategy = git(repo, ["config", "--default", "ort", "--get", "pull.twohead"])?.trim()
+    if strategy != "ort" && strategy != "recursive" {
+        fail invalid("custom pull.twohead strategy. Review the changes and merge with Git.")
+    }
+    let current = git(repo, ["branch", "--show-current"])?.trim()
+    let target = if current.is_empty() { "HEAD" } else { current.clone() }
+    let key = "branch.$target.mergeOptions"
+    let defaults = git(repo, ["config", "--default", "", "--get", key.clone()])?
+    for option in defaults.trim().split(" ") {
+        if option.is_empty() || option == "--ff" || option == "--no-ff" || option == "--ff-only" ||
+            option == "--squash" || option == "--no-squash" || option == "--commit" || option == "--no-commit" ||
+            option == "--overwrite-ignore" || option == "--no-overwrite-ignore" || option == "--autostash" ||
+            option == "--no-edit" || option == "--stat" || option == "--no-stat" || option == "--log" ||
+            option == "--no-log" || option == "--no-autostash" || option == "--verify-signatures" { continue }
+        fail invalid("custom $key. Review the changes and merge with Git.")
+    }
+}
+
+priv fn integrate(verb: str, repo: str, root: str, marker: Vec<u8>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if verb == "review" {
+        let base = verified_oid(marker)?
+        std.sys.Stdio.write_out(git(root, ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.filemode=true", "status", "--short", "--branch", "--untracked-files=normal", "--ignore-submodules=none"])?)?
+        std.sys.Stdio.write_out(git(root, ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.filemode=true", "diff", "--stat", base.clone(), "--"])?)?
+        return 0
+    }
+    if verb == "merge" {
+        // Workspace locks cover individual agents. The destination of a
+        // fast-forward is shared. Never queue another merge behind a hook.
+        let guard = std.sys.Fs.open("${home_for(repo)}/.git.merge.lock", .ReadWriteCreateNoFollow)?
+        defer std.sys.Fs.close_quiet(move guard)
+        std.sys.Fs.lock(guard, .ExclusiveNonBlocking) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => fail invalid("another Bloodwork merge is in progress. Check the main checkout before retrying."),
+            e => fail e,
+        }
+        let base = verified_oid(marker)?
+        let admin = registered_admin(repo, root)?
+        if admin.is_empty() { fail invalid(root) }
+        merge_ready(root, admin, false, base.len() / 2)?
+        merge_ready(repo, "$repo/.git", true, base.len() / 2)?
+        let tip = verified_oid(std.bytes.of_str(git(root, ["rev-parse", "--verify", "HEAD"])?.trim()))?
+        if tip == base { fail invalid("No new commits. Commit the workspace changes first.") }
+        let _ = git(repo, ["merge-base", "--is-ancestor", base.clone(), tip.clone()])?
+        let destination = verified_oid(std.bytes.of_str(git(repo, ["rev-parse", "--verify", "HEAD"])?.trim()))?
+        let common = git(repo, ["merge-base", destination.clone(), tip.clone()]) catch {
+            std.sys.IoError { .. } => fail invalid("cannot verify a common ancestor. Inspect Git history before merging.")
+        }
+        if common.trim() == tip {
+            std.sys.Stdio.write_out("Already up to date.\n")?
+            return 0
+        }
+        if common.trim() != destination {
+            fail invalid("cannot fast-forward because the branches diverged. Update the workspace from the main checkout and review it before retrying.")
+        }
+        merge_defaults(repo)?
+        // Git normally overwrites ignored paths. Have Git check the
+        // actual update, including file/directory conflicts. Pin fast-
+        // forward semantics even with branch-specific merge defaults.
+        let result = git(repo, ["-c", "core.ignoreStat=false", "merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", "--no-squash", "--commit", tip.clone()])?
+        if git(repo, ["rev-parse", "--verify", "HEAD"])?.trim() != tip {
+            fail invalid("destination changed during merge. Inspect git status and git log before retrying.")
+        }
+        std.sys.Stdio.write_out(result)?
+        return 0
+    }
+    fail invalid(verb)
+}
+
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name == "base" || name.len() > 80 { return false }
+    for c in name.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+// Linked workspaces keep their Git spelling in the CLI and refs. Encode
+// separators, dots and capitals in a single lowercase component so APFS
+// cannot fold two names together or place a lock inside another slot.
+// Existing simple names and their lock paths stay byte-for-byte identical.
+priv fn workspace_key(name: str) -> str {
+    if name.starts_with("-") || name == "HEAD" { return "" }
+    if valid_name(name) { return name.clone() }
+    if name.is_empty() || name.len() > 80 || name == "base" || name.contains("..") || name.ends_with(".") { return "" }
+    for part in name.split("/") {
+        if part.is_empty() || part.starts_with(".") || std.text.ascii_lower_str(part).ends_with(".lock") { return "" }
+    }
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(name) {
+        if b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 45 || b == 95 { out.push_byte(b) }
+        else if b >= 65 && b <= 90 { out.push_byte(43); out.push_byte(b + 32) }
+        else if b == 47 { out.push_str("+1") }
+        else if b == 46 { out.push_str("+2") }
+        else { return "" }
+    }
+    out.to_str() catch { std.Malformed { .. } => return "" }
+}
+
+// Only recognize canonical keys, including when scanning a store with
+// interrupted setups, unrelated directories or manually renamed slots.
+priv fn workspace_name(key: str) -> str {
+    if valid_name(key) && !key.starts_with("-") { return key.clone() }
+    if !key.contains("+") || key.len() > 160 { return "" }
+    let out = std.bytes.Bytes.new()
+    let escape = false
+    for b in std.bytes.of_str(key) {
+        if !escape && b == 43 { escape = true; continue }
+        if !escape { out.push_byte(b) }
+        else if b >= 97 && b <= 122 { out.push_byte(b - 32) }
+        else if b == 49 { out.push_byte(47) }
+        else if b == 50 { out.push_byte(46) }
+        else { return "" }
+        escape = false
+    }
+    let name = out.to_str() catch { std.Malformed { .. } => return "" }
+    if !escape && workspace_key(name) == key { name } else { "" }
+}
+
+priv fn slot_name(slot: str) -> str fails { std.sys.IoError } {
+    let name = workspace_name(std.path.file_name(slot) ?? "")
+    if name.is_empty() { fail invalid(slot) }
+    name
+}
+
+priv fn invalid(path: str) -> std.sys.IoError {
+    std.sys.IoError { path: path.clone(), kind: .Invalid }
+}
+
+
+priv fn verified_oid(data: Vec<u8>) -> str fails { std.sys.IoError } {
+    let text = std.text.from_utf8_slice(data.view_of()) catch { std.Malformed { .. } => fail invalid("base") }
+    if text.len() != 40 && text.len() != 64 { fail invalid("base") }
+    for c in text.chars() {
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { fail invalid("base") }
+    }
+    text
+}
+
+priv fn env_safe() -> bool needs { std.sys.Env } {
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE"] {
+        if std.sys.Env.var(key) is .Some(_) { return false }
+    }
+    true
+}
+
+// --no-checkout leaves post-checkout to us, once the files and index exist.
+priv fn notify_checkout(program: str, root: str, head: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let null_oid = if head.len() == 40 { "0000000000000000000000000000000000000000" } else { "0000000000000000000000000000000000000000000000000000000000000000" }
+    let _ = git_with(program, root, ["hook", "run", "--ignore-missing", "post-checkout", "--", null_oid.clone(), head.clone(), "1"])?
+}
+
+// Loose refs on default APFS fold case. Packed refs do not. Also check
+// each shared prefix: creating Team/b next to team/a would become team/b
+// when Git enumerates and packs the directory, leaving HEAD dangling.
+priv fn ref_conflict(wanted: str, stored: str) -> bool {
+    let a = wanted.split("/")
+    let b = stored.split("/")
+    for i in 0..a.len() {
+        if i >= b.len() { return true }
+        if a[i] == b[i] { continue }
+        return std.text.ascii_lower_str(a[i]) == std.text.ascii_lower_str(b[i])
+    }
+    true
+}
+
+// Inspect only ordinary, bounded file-backed refs. Git remains authoritative
+// for unusual names, symbolic refs, large packs and other storage formats.
+priv fn packed_snapshot(db: str) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let refs = Map.new<str, str>()
+    if !present(db, "packed-refs")? { return refs }
+    let file = "$db/packed-refs"
+    if std.sys.Fs.stat(file)?.len > 1048576 { fail invalid(file) }
+    let data = read_marker(file)?
+    if !data.starts_with("# pack-refs with:") || !data.ends_with("\n") || data.contains("\x00") { fail invalid(file) }
+    let prefix = " refs/heads/"
+    if !data.contains(prefix) { return refs }
+    for line in data.split("\n") {
+        if !line.contains(prefix) { continue }
+        let at = line.find(prefix) catch { std.NotFound => fail invalid(file) }
+        let id = verified_oid(std.bytes.of_str(line[0..at]))?
+        let branch = line[at + prefix.len()..line.len()].clone()
+        if branch.is_empty() || branch.contains(" ") || branch.contains("\r") || branch.contains("\t") || refs.contains(branch) { fail invalid(file) }
+        refs.insert(move branch, move id)
+    }
+    refs
+}
+
+// Read each reference with one metadata check per component. Only
+// direct, regular loose refs can override a packed entry. Never follow a
+// symlink or treat a malformed loose record as a missing one.
+priv fn direct_tip_in(parent: str, local: str, packed: Map<str, str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts = local.split("/")
+    let path = parent.clone()
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part == "." || part == ".." { fail invalid(local) }
+        path = "$path/$part"
+        let info = std.sys.Fs.stat(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => return packed.lookup(local) ?? "",
+            e => fail e,
+        }
+        if i + 1 < parts.len() {
+            if info.kind != .Dir { fail invalid(path) }
+        } else if info.kind != .File || (info.len != 41 && info.len != 65) { fail invalid(path) }
+    }
+    let value = std.sys.Fs.read(path)?
+    if (value.len() != 41 && value.len() != 65) || value[value.len() - 1] != 10 { fail invalid(path) }
+    verified_oid(value[0..value.len() - 1].to_vec())?
+}
+
+priv fn direct_tip(db: str, local: str, packed: Map<str, str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !present(db, "refs/heads")? { return packed.lookup(local) ?? "" }
+    let parent = "$db/refs/heads"
+    if std.sys.Fs.stat(parent)?.kind != .Dir { fail invalid(parent) }
+    direct_tip_in(parent, local, packed)?
+}
+
+// Compare only against a commit already resolved by Git. A loose
+// override always wins, including one created while reading the pack.
+priv fn matches_tip(db: str, branch: str, tip: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if workspace_key(branch).is_empty() { return false }
+    let ref = "refs/heads/$branch"
+    if present(db, ref)? { return read_marker("$db/$ref")? == "$tip\n" }
+    if present(db, "commondir")? || present(db, "reftable")? { return false }
+    direct_tip(db, branch, packed_snapshot(db)?)? == tip
+}
+
+priv fn direct_head(db: str, admin: str, name: str, packed: Map<str, str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.stat("$admin/HEAD")?
+    if info.kind != .File || info.len > 256 { return false }
+    let line = std.sys.Fs.read_text("$admin/HEAD") catch {
+        std.Malformed { .. } => return false,
+        e => fail e,
+    }
+    let prefix = "ref: refs/heads/"
+    if !line.starts_with(prefix) || !line.ends_with("\n") { return false }
+    let local = line[prefix.len()..line.len() - 1].clone()
+    if workspace_key(local).is_empty() || ref_conflict(name, local) { return false }
+    // A symbolic branch can point to a different, even unborn, branch.
+    !direct_tip_in("$db/refs/heads", local, packed)?.is_empty()
+}
+
+@derive(Copy)
+priv enum BranchCheck { Clear, Changing, Uncertain }
+
+// The caller holds the registration lock. Distinguish a sibling that
+// may still be writing HEAD from a layout that needs Git's full checks.
+priv fn file_branch(repo: str, name: str, leaf_only: bool, existing: bool) -> BranchCheck needs { std.sys.Fs } fails { std.sys.IoError } {
+    if workspace_key(name).is_empty() { return .Uncertain }
+    let db = "$repo/.git"
+    if present(db, "commondir")? || present(db, "reftable")? ||
+        !present(db, "refs/heads")? || std.sys.Fs.stat("$db/refs/heads")?.kind != .Dir { return .Uncertain }
+    let parts = name.split("/")
+    let parent = "$db/refs/heads"
+    let found = false
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let key = std.text.ascii_lower_str(part)
+        let child = false
+        for entry in std.sys.Fs.list(parent)? {
+            if std.text.ascii_lower_str(entry.name) != key { continue }
+            if entry.name != part { return .Uncertain }
+            if i + 1 == parts.len() {
+                if !existing || entry.kind != .File { return .Uncertain }
+                found = true
+            } else if entry.kind != .Dir { return .Uncertain }
+            child = true
+        }
+        if !child {
+            // The filesystem may fold names beyond ASCII.
+            if (leaf_only && i + 1 != parts.len()) || present(parent, part)? { return .Uncertain }
+            break
+        }
+        parent = "$parent/$part"
+    }
+    // Git publishes packed refs before pruning loose files. Inspect
+    // the packed file last so a concurrent pack cannot hide a name.
+    let packed = packed_snapshot(db)?
+    for branch in packed.keys_view() {
+        if existing && branch == name { found = true; continue }
+        if ref_conflict(name, branch) { return .Uncertain }
+    }
+    if existing && (!found || direct_tip_in("$db/refs/heads", name, packed)?.is_empty()) { return .Uncertain }
+    if !direct_head(db, db, name, packed)? { return .Uncertain }
+    if !present(db, "worktrees")? { return .Clear }
+    if std.sys.Fs.stat("$db/worktrees")?.kind != .Dir { return .Uncertain }
+    for entry in std.sys.Fs.list("$db/worktrees")? {
+        if entry.kind != .Dir { return .Uncertain }
+        let admin = "$db/worktrees/${entry.name}"
+        let valid = direct_head(db, admin, name, packed) catch {
+            std.sys.IoError { kind: .NotFound, .. } => return .Changing,
+            e => fail e,
+        }
+        if !valid { return .Uncertain }
+    }
+    .Clear
+}
+
+// Hold the registration lock from namespace inspection through creation.
+// Check empty loose-ref directories too, which for-each-ref cannot see.
+priv fn guard_branch(program: str, repo: str, name: str, existing: bool) needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (file_branch(repo, name, false, existing) catch { std.sys.IoError { .. } => .Uncertain }) is .Clear { return }
+    let parts = name.split("/")
+    let parent = "$repo/.git/refs/heads"
+    // Reftable repositories use a sentinel file in place of this directory.
+    let loose = std.sys.Fs.exists(parent)? && std.sys.Fs.stat(parent)?.kind == .Dir
+    for i in 0..parts.len() - 1 {
+        if !loose { break }
+        let part = parts[i]
+        if !present(parent, part)? { break }
+        let exact = for entry in std.sys.Fs.list(parent)? {
+            if entry.name == part && entry.kind == .Dir { break true }
+        } else { false }
+        if !exact { fail invalid("branch directory spelling conflicts with $name") }
+        parent = "$parent/$part"
+    }
+    // Other Git clients do not take our lock. If the directory count
+    // changed, repeat both read-only queries before reporting damage.
+    for _ in 0..2 {
+        if listed_branch(program, repo, name, existing)? { return }
+    }
+    let dir = "$repo/.git/worktrees"
+    let problem = "incomplete worktree registration"
+    let advice = "inspect git worktree list --porcelain and repair the registration before retrying"
+    if std.sys.Fs.exists(dir)? && std.sys.Fs.stat(dir)?.kind == .Dir {
+        for entry in std.sys.Fs.list(dir)? {
+            if entry.kind != .Dir { continue }
+            let admin = "$dir/${entry.name}"
+            if !present(admin, "gitdir")? || !present(admin, "HEAD")? {
+                fail invalid("$problem at $admin. $advice")
+            }
+        }
+    }
+    fail invalid("$problem in $dir. $advice")
+}
+
+priv fn listed_branch(program: str, repo: str, name: str, existing: bool) -> bool needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    // A path prefix passed to Git can skip packed refs with different
+    // capitalization even with --ignore-case. Enumerate only local heads.
+    // Both reads share the registration lock. Join both before any
+    // branch creation, even if the other inspection fails.
+    let checked_out = ""
+    let refs = scope {
+        let listing = fork { try git_with(program, repo, ["worktree", "list", "--porcelain", "-z"]) }
+        let result = try git_with(program, repo, ["for-each-ref", "--format=%(refname:strip=2)%00%(symref)", "refs/heads/"])
+        checked_out = match std.tasks.Task.join_ok(move listing) { .Ok(value) => value, .Err(e) => fail e }
+        match result { .Ok(value) => value, .Err(e) => fail e }
+    }
+    let found = false
+    for row in refs.split("\n") {
+        if row.is_empty() { continue }
+        let fields = row.split("\x00")
+        if fields.len() != 2 || fields[0].is_empty() { fail invalid(repo) }
+        let branch = fields[0]
+        if existing && branch == name {
+            // A selected branch may have become an alias while staging.
+            if !fields[1].is_empty() { fail invalid("expected a direct local branch: $name") }
+            found = true
+            continue
+        }
+        if ref_conflict(name, branch) {
+            fail invalid("branch $name conflicts with $branch. Use --branch with the exact spelling of an available local branch")
+        }
+    }
+    if existing && !found { fail invalid("branch disappeared before checkout: $name") }
+    check_listed_branches(repo, name, checked_out)?
+}
+
+// A damaged HEAD can appear as "detached" at the null object ID.
+// A missing gitdir can make an entire worktree disappear from Git's
+// listing. Neither proves that an unborn branch name is available.
+priv fn check_listed_branches(repo: str, name: str, listing: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let problem = "incomplete worktree registration. Inspect git worktree list and $repo/.git/worktrees before retrying"
+    let expected: u64 = 1
+    let dir = "$repo/.git/worktrees"
+    if present("$repo/.git", "worktrees")? {
+        if std.sys.Fs.stat(dir)?.kind != .Dir { fail invalid(problem) }
+        for entry in std.sys.Fs.list(dir)? {
+            if entry.kind == .Dir { expected += 1 }
+            else if entry.kind == .Symlink { fail invalid(problem) }
+        }
+    }
+    if !listing.ends_with("\x00\x00") { fail invalid(problem) }
+    let seen: u64 = 0
+    let prefix = "branch refs/heads/"
+    for record in listing.split("\x00\x00") {
+        if record.is_empty() { continue }
+        let fields = record.split("\x00")
+        if !fields[0].starts_with("worktree ") { fail invalid(problem) }
+        let detail = "incomplete worktree registration for ${fields[0]}. Inspect git worktree list --porcelain and repair HEAD before retrying"
+        if fields.len() < 3 || !fields[1].starts_with("HEAD ") { fail invalid(detail) }
+        let oid = verified_oid(std.bytes.of_str(fields[1][5..fields[1].len()]))?
+        let line = fields[2]
+        if line == "detached" {
+            if oid == "0000000000000000000000000000000000000000" ||
+                oid == "0000000000000000000000000000000000000000000000000000000000000000" { fail invalid(detail) }
+        } else {
+            if !line.starts_with(prefix) || line.len() == prefix.len() { fail invalid(detail) }
+            if ref_conflict(name, line[prefix.len()..line.len()]) {
+                fail invalid("branch $name conflicts with a checked-out branch: $line")
+            }
+        }
+        seen += 1
+    }
+    seen == expected
+}
+
+// Serialize branch aliases, native checkouts, configuration upgrades
+// and cases that could not be resolved under the shared lock.
+priv fn worktree_git(program: str, repo: str, branch: str, move args: Vec<str>) -> str needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let store = home_for(repo)
+    if std.sys.Fs.stat(store)?.kind != .Dir { fail invalid(store) }
+    let guard = std.sys.Fs.open("$store/.git.registration.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move guard)
+    std.sys.Fs.lock(guard, .Exclusive)?
+    if !branch.is_empty() { guard_branch(program, repo, branch, args.contains("--no-guess-remote"))? }
+    git_with(program, repo, move args)?
+}
+
+// A sibling may retire after Git enumerates worktrees but before it
+// resolves the administrative directory. Match just a missing immediate
+// child of this repository's worktrees directory, never a workspace path.
+priv fn vanished_registration(repo: str, error: str) -> bool {
+    let prefix = "fatal: Invalid path '$repo/.git/worktrees/"
+    let suffix = "': No such file or directory"
+    let line = error.trim()
+    if !line.starts_with(prefix) || !line.ends_with(suffix) || line.len() <= prefix.len() + suffix.len() { return false }
+    let child = line[prefix.len()..line.len() - suffix.len()]
+    child != "." && child != ".." && !child.contains("/") && !child.contains("\n")
+}
+
+// Git creates the worktrees/<id> directory before writing HEAD.
+// A sibling can also disappear during removal. Repeat the full read
+// under the shared registration lock only for that missing evidence.
+// Never retry a write here. Persistent ambiguity still goes exclusive.
+priv fn shared_branch(repo: str, name: str, existing: bool) -> bool needs { std.tasks.Tasks, std.sys.Fs } {
+    for attempt in 0..3 {
+        let result = file_branch(repo, name, !existing, existing) catch { std.sys.IoError { .. } => return false }
+        match result { .Clear => return true, .Uncertain => return false, .Changing => {} }
+        if attempt == 2 { return false }
+        std.tasks.sleep(std.time.millis(attempt.to_i64() + 1)) catch { std.tasks.Cancelled { .. } => return false }
+    }
+    false
+}
+
+// A simultaneous Git process can be between creating its worktrees/<id>
+// directory and writing commondir. Drain siblings and repeat just the failed
+// step under an exclusive lock. The workspace lock still protects this name.
+priv fn parallel_git(base: Repository, root: str, existing: str, args: Vec<str>) needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let repo = base.root
+    // Git can write the shared repository config while enabling
+    // relative worktrees. Keep the actual add exclusive in this case.
+    if base.serial_add {
+        let _ = worktree_git(base.program, repo, existing, args.clone())?
+        return
+    }
+    let guard = std.sys.Fs.open("${home_for(repo)}/.git.registration.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move guard)
+    std.sys.Fs.lock(guard, .Shared)?
+    // The workspace lock also guards the exact branch name for a
+    // same-name reopen. Aliases always use the exclusive path.
+    if !existing.is_empty() && !shared_branch(repo, existing, true) {
+        std.sys.Fs.lock(guard, .Unlock)?
+        std.sys.Fs.lock(guard, .Exclusive)?
+        guard_branch(base.program, repo, existing, true)?
+        let _ = git_with(base.program, repo, args.clone())?
+        return
+    }
+    let cmd = std.sys.command(base.program)
+    cmd.args = ["-C", repo.clone()]
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.timeout_ns = 180000000000
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status is .Code { code: 0 } { return }
+    // The last removal can also retire the worktrees directory between
+    // Git creating its parent and registering this already-reserved ref.
+    let lost_parent = result.stderr.trim() == "fatal: Invalid path '$repo/.git/worktrees': No such file or directory"
+    let raced = lost_parent || vanished_registration(repo, result.stderr) || (result.stderr.contains("worktrees/") &&
+        (result.stderr.contains("/commondir") || result.stderr.contains("could not create directory of") ||
+        result.stderr.contains("could not create leading directories of")))
+    if raced && !std.sys.Fs.exists(root)? {
+        std.sys.Fs.lock(guard, .Unlock)?
+        std.sys.Fs.lock(guard, .Exclusive)?
+        if present(std.path.parent(root) ?? "/", std.path.file_name(root) ?? "")? { fail invalid(root) }
+        if !existing.is_empty() { guard_branch(base.program, repo, existing, true)? }
+        let _ = git_with(base.program, repo, args.clone())?
+        return
+    }
+    std.sys.Stdio.eprintln(result.stderr)
+    fail invalid(root)
+}
+
+// Fresh siblings often arrive during the short exclusive reservation
+// of their first common prefix. Give that writer time to finish before
+// joining the blocking queue. A busy repository still uses normal flock.
+priv fn registration_read(guard: std.os.Fd) needs { std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
+    for _ in 0..3 {
+        std.sys.Fs.lock(guard, .SharedNonBlocking) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.tasks.sleep(std.time.millis(2)) catch { std.tasks.Cancelled { .. } => break }
+                continue
+            },
+            e => fail e,
+        }
+        return
+    }
+    std.sys.Fs.lock(guard, .Shared)?
+}
+
+// Different leaf names can be reserved concurrently when every parent
+// directory already has an unambiguous spelling. Fold the leaf lock key
+// even on case-sensitive volumes. A collision only delays another caller.
+// Keep the shared registration lock throughout so exclusive checks and
+// prefix creation still serialize with this operation.
+priv fn reserve_leaf(base: Repository, name: str, head: str) -> bool needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let repo = base.root
+    let store = home_for(repo)
+    if std.sys.Fs.stat(store)?.kind != .Dir { fail invalid(store) }
+    let guard = std.sys.Fs.open("$store/.git.registration.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move guard)
+    registration_read(guard)?
+    if name.contains("/") {
+        let parent = std.path.parent(name) ?? return false
+        let dir = "refs/heads/$parent"
+        let db = "$repo/.git"
+        if !(present(db, dir) catch { std.sys.IoError { .. } => return false }) {
+            // The first child establishes its parents with exclusive
+            // ownership. A queued sibling can use the new directory.
+            std.sys.Fs.lock(guard, .Unlock)?
+            std.sys.Fs.lock(guard, .Exclusive)?
+            if !(present(db, dir) catch { std.sys.IoError { .. } => return false }) {
+                guard_branch(base.program, repo, name, false)?
+                let _ = git_with(base.program, repo, ["branch", "--quiet", name.clone(), head.clone()])?
+                return true
+            }
+            std.sys.Fs.lock(guard, .Unlock)?
+            std.sys.Fs.lock(guard, .Shared)?
+        }
+    }
+    let bucket = std.hash.xxh64(std.bytes.of_str(std.text.ascii_lower_str(name)).view_of(), 0) % 64
+    let leaf = std.sys.Fs.open("$store/.git.leaf-$bucket.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move leaf)
+    std.sys.Fs.lock(leaf, .Exclusive)?
+    if !shared_branch(repo, name, false) { return false }
+    let _ = git_with(base.program, repo, ["branch", "--quiet", name.clone(), head.clone()])?
+    true
+}
+
+priv fn add_clean(base: Repository, root: str, name: str, head: str) needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !reserve_leaf(base, name, head)? {
+        let _ = worktree_git(base.program, base.root, name, ["branch", "--quiet", name.clone(), head.clone()])?
+    }
+    parallel_git(base, root, "", ["worktree", "add", "--quiet", "--no-checkout", "--no-guess-remote", root.clone(), name.clone()]) catch {
+        e => {
+            // A ref may already be in use elsewhere. Never remove it on failure.
+            std.sys.Stdio.eprintln("bloodwork: created branch $name at $head. Inspect git worktree list and git branch before retrying.")
+            fail e
+        },
+    }
+}

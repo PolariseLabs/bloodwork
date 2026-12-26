@@ -1,0 +1,706 @@
+namespace bloodwork
+
+// These short forms keep Git's branch, history and index in the original
+// repository. Explicit SOURCE and STORE arguments still select 0.6 snapshots.
+priv fn shortcut(args: Vec<str>) -> bool {
+    if args.len() == 0 { return false }
+    match args[0] {
+        "new" | "path" | "remove" | "status" | "recover" | "merge" | "review" | "freeze" | "sleep" | "wake" => true,
+        "list" => args.len() == 1,
+        "stack" => args.len() == 3,
+        "usage" => args.len() == 2,
+        "ready" => args.len() == 2 || (args.len() == 4 && (args[2] == "--branch" || args[2] == "--from")),
+        "view" | "batch" => view_start(args) != 0,
+        "cool" => args.len() == 2 || (args.len() == 3 && args[2] == "--discard-caches"),
+        "run" => args.len() >= 4 && args[2] == "--",
+        _ => false,
+    }
+}
+
+// With a verified all-regular index, enumerate only tracked directories.
+// Never descend into ignored dependencies. Require an exact path match,
+// falling back to Git for normalization and other unusual layouts.
+priv fn extra_paths(src: str, rel: str, tracked: Set<str>, mut inventory: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count: u64 = 0
+    for entry in std.sys.Fs.list(std.path.join(src, rel))? {
+        let part = std.path.join(rel, entry.name)
+        if !tracked.contains(part) {
+            inventory.push("? $part\x00")
+        } else if entry.kind == .Dir {
+            count += extra_paths(src, part, tracked, mut inventory)?
+        } else if entry.kind == .File { count += 1 }
+        else { fail invalid(part) }
+    }
+    count
+}
+
+priv fn stage_source(program: str, src: str, slot: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let inventory = git_with(program, src, ["ls-files", "-v", "--stage", "--others", "--directory", "-z"])?
+    stage_inventory(src, slot, inventory, true)?
+}
+
+priv fn stage_inventory(src: str, slot: str, inventory: str, save_locks: bool) needs { std.sys.Fs, Darwin } fails { std.sys.IoError } {
+    let skip = Set.new<str>()
+    let split = Set.new<str>()
+    let modules = std.bytes.Bytes.new()
+    let _ = skip.insert("$src/.git")
+    for entry in inventory.split("\x00") {
+        if entry.is_empty() { continue }
+        if !entry.starts_with("? ") {
+            // Status can hide local edits behind special index flags.
+            if !entry.starts_with("H ") { fail invalid("unsupported Git index flags, check git ls-files -v") }
+            let record = entry[2..entry.len()]
+            if record.starts_with("160000 ") { fail invalid("submodule") }
+            if record.starts_with("120000 ") {
+                let tab = record.find("\t") catch { std.NotFound => fail invalid(src) }
+                let rel = record[tab + 1..record.len()]
+                validate_link(src, "$src/$rel")?
+            }
+            continue
+        }
+        let item = entry[2..entry.len()]
+        let rel = if item.ends_with("/") { item[0..item.len() - 1].clone() } else { item.clone() }
+        let path = "$src/$rel"
+        let _ = skip.insert(path.clone())
+        if (rel == "node_modules" || rel.ends_with("/node_modules")) && std.sys.Fs.stat(path)?.kind == .Dir {
+            modules.push_str(rel)
+            modules.push_byte(0)
+        }
+        let parent = std.path.parent(path) ?? "/"
+        while parent != src {
+            if !parent.starts_with("$src/") { fail invalid(path) }
+            let _ = split.insert(parent.clone())
+            parent = std.path.parent(parent) ?? "/"
+        }
+    }
+    std.sys.Fs.create_dir_mode("$slot/files", 448)?
+    tracked_tree(src, "$slot/files", split, skip)?
+    std.sys.Fs.write_atomic("$slot/modules", std.bytes.Bytes.into_vec(move modules).view_of())?
+    std.sys.Fs.create_dir_mode("$slot/origin", 448)?
+    if !save_locks { return }
+    for name in ["bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"] {
+        let file = "$slot/files/$name"
+        if std.sys.Fs.exists(file)? { clone_entry(file, "$slot/origin/$name")? }
+    }
+}
+
+priv fn tracked_tree(src: str, dst: str, split: Set<str>, skip: Set<str>) needs { std.sys.Fs, Darwin } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(src)? {
+        let path = std.path.join(src, entry.name)
+        if skip.contains(path) { continue }
+        let out = std.path.join(dst, entry.name)
+        if entry.kind == .Dir && split.contains(path) {
+            std.sys.Fs.create_dir_mode(out, 448)?
+            tracked_tree(path, out, split, skip)?
+        } else {
+            clone_entry(path, out)?
+        }
+    }
+}
+
+// A stack inherits committed source from its parent. Dependency locations
+// always refer to the original installation, even for an unopened parent.
+priv fn record_modules(base: Repository, slot: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let modules = std.bytes.Bytes.new()
+    for item in git_with(base.program, base.root, ["ls-files", "--others", "--directory", "-z"])?.split("\x00") {
+        if item == "node_modules/" || item.ends_with("/node_modules/") {
+            modules.push_str(item[0..item.len() - 1])
+            modules.push_byte(0)
+        }
+    }
+    std.sys.Fs.write("$slot/modules", std.bytes.Bytes.into_vec(move modules))?
+}
+
+// Only a complete index for the requested tree can supply tracked files.
+// Never infer cleanliness from a branch name or a matching tip alone.
+priv fn source_index(base: Repository, mut inventory: str, mut tracked: Set<str>) -> Vec<u8> needs { std.sys.Fs } {
+    let original = clean_index(base, mut tracked) catch { std.sys.IoError { .. } => return [] }
+    if original.is_empty() { return [] }
+    let count = extra_paths(base.root, "", tracked, mut inventory) catch { std.sys.IoError { .. } => return [] }
+    if count == 0 || count != indexed(original.view_of(), 8) { return [] }
+    original
+}
+
+// After index publication, require exactly the tracked paths and Git's
+// own registration. Let Git inspect other layouts and ambiguous listings.
+priv fn verify_files(base: Repository, root: str, original: Vec<u8>, tracked: Set<str>, seeded: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if seeded {
+        let extras = ""
+        let count = extra_paths(root, "", tracked, mut extras)?
+        if extras == "? .git\x00" && count == indexed(original.view_of(), 8) { return }
+    }
+    check_extras(base, root)?
+}
+
+priv fn publish_files(base: Repository, slot: str, name: str, head: str, move snapshot: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let root = "$slot/project"
+    let admin = registered_admin(base.root, root)?
+    empty_index(admin)?
+    // Compare the entire private stage before renames change file ctimes.
+    if !snapshot.is_empty() && !ordinary_files("$slot/files", snapshot.view_of(), 20) {
+        fail invalid("checkout files changed during registration. Inspect $slot/files")
+    }
+    for entry in std.sys.Fs.list("$slot/files")? {
+        publish_entry("$slot/files/${entry.name}", "$root/${entry.name}")?
+    }
+    let seeded = seed_index(base, root, name, move snapshot) catch { std.sys.IoError { .. } => false }
+    if !seeded {
+        initial_index(base, root, admin, head)?
+        if !compare_contents(root, admin, Comparison { program: base.program.clone(), revision: head.clone(), checkout: true })? {
+            fail invalid("inspect changes in $root before recovery")
+        }
+    }
+    seeded
+}
+
+priv fn register(base: Repository, src: str, slot: str) -> bool needs { std.sys.Env, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let repo = base.root
+    let name = slot_name(slot)?
+    let head = if src == repo { base.head.clone() } else { git_with(base.program, src, ["rev-parse", "--verify", "HEAD"])?.trim() }
+    // Publish setup metadata atomically, without a device flush per agent.
+    // These are reconstructible Git/inventory values. A missing marker after
+    // power loss blocks reuse. Never infer a base from a later branch tip.
+    std.sys.Fs.write_atomic("$slot/starting", std.bytes.of_str(head.trim()).view_of())?
+    let db = "$repo/.git"
+    for path in ["info/sparse-checkout", "index.lock", "MERGE_HEAD", "rebase-apply", "rebase-merge"] {
+        if std.sys.Fs.exists("$db/$path")? { fail invalid(path) }
+    }
+    let root = "$slot/project"
+    let inventory = ""
+    let tracked = Set.new<str>()
+    let original: Vec<u8> = if src == repo { source_index(base, mut inventory, mut tracked) } else { [] }
+    if src == repo && original.is_empty() && repair_checkout(base, slot, "", false)? { return true }
+    if original.is_empty() && !git_with(base.program, src, ["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
+        if src != repo { fail invalid("Commit the parent branch before stacking.") }
+        std.sys.Stdio.eprintln("bloodwork: dirty source, using Git checkout of HEAD")
+        checkout_revision(base, slot, head, "")?
+        return true
+    }
+    if !base.can_clone && (src == repo || std.sys.Env.var("GIT_REPLACE_REF_BASE") is .Some(_) || checkout_policy(base)?.native) {
+        checkout_revision(base, slot, head, "")?
+        return true
+    }
+    if !original.is_empty() {
+        stage_inventory(src, slot, inventory, true)?
+    } else { stage_source(base.program, src, slot)? }
+    if src != repo { record_modules(base, slot)? }
+    pin_nested(slot, "$slot/files")?
+    // Recheck the pinned commit before registration, including packed refs
+    // and stacks where the worktree has its own HEAD.
+    if src != repo || !same_head(base) {
+        if git_with(base.program, src, ["rev-parse", "--verify", "HEAD"])?.trim() != head { fail invalid("Base moved during launch") }
+    }
+    // The Git command exclusively owns registration and branch creation.
+    let snapshot = stage_index(base, slot, original)?
+    add_clean(base, root, name, head)?
+    check_transfer(base, root, name, head)?
+    let seeded = publish_files(base, slot, name, head, move snapshot)?
+    verify_files(base, root, original, tracked, seeded)?
+    check_transfer(base, root, name, head)?
+    publish_entry("$slot/starting", "$slot/base")?
+    true
+}
+
+// Ordinary branches can share Git's root and commit query. For unusual
+// layouts or arbitrary revisions, let Git resolve the selection separately.
+priv fn launch_refs(query: Repository, args: Vec<str>, selected: bool) -> Repository needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if !selected { return git_root(query.root, query.program, true, false, BranchHint {})? }
+    if args[2] == "--branch" {
+        let hint = branch_hint(query.root, args[3]) catch { std.sys.IoError { .. } => BranchHint {} }
+        if !hint.tip.is_empty() { return git_root(query.root, query.program, true, true, hint)? }
+    }
+    scope {
+        let selection = fork { try selected_commit(query, args[2], args[3]) }
+        let result = try git_root(query.root, query.program, true, true, BranchHint {})
+        let commit = std.tasks.Task.join_ok(move selection)
+        let base = match result { .Ok(value) => value, .Err(e) => fail e }
+        let target = match commit { .Ok(value) => value, .Err(e) => fail e }
+        base.target = target.tip.clone()
+        base.target_tree = target.tree.clone()
+        base
+    }
+}
+
+// Join configuration discovery and revision checks before staging.
+priv fn launch_base(src: str, program: str, args: Vec<str>, selected: bool) -> Repository needs { std.sys.Env, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if src == "/" || std.sys.Fs.stat("$src/.git")?.kind != .Dir { fail invalid(src) }
+    let query = Repository { root: src.clone(), program: program.clone(), head: "" }
+    scope {
+        let config = fork { try checkout_policy(query) }
+        let result = try launch_refs(query, args, selected)
+        let configured = std.tasks.Task.join_ok(move config)
+        let base = match result { .Ok(value) => value, .Err(e) => fail e }
+        let policy = match configured { .Ok(value) => value, .Err(e) => fail e }
+        base.can_clone = !policy.native && !(std.sys.Env.var("GIT_REPLACE_REF_BASE") is .Some(_))
+        base.serial_add = policy.serial
+        base
+    }
+}
+
+// A worktree's HEAD is different from the source HEAD. Only discover
+// existing workspaces from there, never pick an implicit starting point.
+priv fn checkout_source(program: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cwd = std.sys.Fs.resolve(".")?
+    if present(cwd, ".git")? && std.sys.Fs.stat("$cwd/.git")?.kind == .Dir { return cwd }
+    let paths = git_with(program, cwd, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"])?.split("\n")
+    if paths.len() != 3 || !paths[2].is_empty() || !paths[1].ends_with("/.git") { fail invalid(cwd) }
+    let top = paths[0]
+    let repo = std.path.parent(paths[1]) ?? ""
+    if repo.is_empty() || repo == "/" || (cwd != top && !cwd.starts_with("$top/")) || std.sys.Fs.resolve(repo)? != repo { fail invalid(cwd) }
+    if top == repo { return repo.clone() }
+    let store = home_for(repo)
+    let slot = std.path.parent(top) ?? ""
+    let name = slot_name(slot)?
+    if top != "$store/${workspace_key(name)}/project" ||
+        std.sys.Fs.stat(store)?.kind != .Dir || std.sys.Fs.stat(slot)?.kind != .Dir ||
+        !present(slot, "base")? || std.sys.Fs.stat("$top/.git")?.kind != .File { fail invalid(cwd) }
+    if registered_admin(repo, top)?.is_empty() { fail invalid(top) }
+    let verb = args[0]
+    if verb == "list" || verb == "status" || verb == "path" || verb == "review" || verb == "usage" ||
+        (verb == "ready" && args.len() == 2 && args[1] == name) { return repo.clone() }
+    fail invalid("run bw $verb from the main checkout at $repo")
+}
+
+priv fn linked(args: Vec<str>) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let selected = (args[0] == "new" || args[0] == "ready") && args.len() == 4 && (args[2] == "--from" || args[2] == "--branch")
+    if args[0] == "new" && args.len() != 2 && !selected { fail invalid("use bw new NAME [--from REV | --branch BRANCH]") }
+    if args[0] == "remove" {
+        if args.len() < 2 || args.len() > 4 { fail invalid("use bw remove NAME [--discard-packages] [--confirm]") }
+        for i in 2..args.len() {
+            if args[i] != "--confirm" && args[i] != "--discard-packages" { fail invalid(args[i]) }
+        }
+        if args.len() == 4 && args[2] == args[3] { fail invalid("duplicate remove option") }
+    }
+    let program = git_program()
+    // A previously opened workspace remains usable on an unborn main branch.
+    let creating = args[0] == "new" || args[0] == "view" || args[0] == "batch" || args[0] == "run" || args[0] == "ready"
+    let src = checkout_source(program, args)?
+    if args[0] == "list" {
+        // Both commands are read-only. Keep the output private until
+        // the root and Git's list have both been verified.
+        let rows = scope {
+            let listing = fork { try git_with(program, src, ["worktree", "list"]) }
+            let result = try git_root(src, program, false, false, BranchHint {})
+            let list = std.tasks.Task.join_ok(move listing)
+            match result { .Ok(_) => {}, .Err(e) => fail e }
+            match list { .Ok(value) => value, .Err(e) => fail e }
+        }
+        std.sys.Stdio.write_out(rows)?
+        return 0
+    }
+    let first = if args.len() > 1 { workspace_key(args[1]) } else { "" }
+    if creating && first.is_empty() { fail invalid("invalid workspace name, see bw --help") }
+    let existing = creating && std.sys.Fs.exists("${home_for(src)}/$first/project")?
+    let base = if creating && !existing { launch_base(src, program, args, selected)? }
+        else { git_root(src, program, false, selected, BranchHint {})? }
+    let repo = base.root
+    let store = home_for(repo)
+    let verb = args[0]
+    if verb == "status" {
+        if args.len() > 2 || (args.len() == 2 && args[1] != "--json") { fail invalid("use bw status [--json]") }
+        workspace_status(base, store, args.len() == 2)?
+        return 0
+    }
+    if !std.sys.Fs.exists(store)? {
+        if !creating && verb != "freeze" && verb != "stack" { fail invalid("no managed workspaces at $store") }
+        std.sys.Fs.create_dir_mode(store, 448) catch {
+            std.sys.IoError { kind: .Exists, .. } => { if std.sys.Fs.stat(store)?.kind != .Dir { fail invalid(store) } },
+            e => fail e,
+        }
+    }
+    if std.sys.Fs.stat(store)?.kind != .Dir { fail invalid(store) }
+    if verb == "freeze" && args.len() == 1 { freeze(repo, store)?; return 0 }
+    if verb == "recover" && (args.len() != 3 || args[2] != "--idle") {
+        fail invalid("stop all workspace commands first, then use bw recover NAME --idle")
+    }
+    if args.len() < 2 || (!selected && verb != "remove" && verb != "recover" && verb != "view" && verb != "batch" && verb != "run" && verb != "cool" && verb != "stack" && args.len() != 2) { fail invalid(verb) }
+    let name = if verb == "stack" { args[2].clone() } else { args[1].clone() }
+    let key = if verb == "stack" { workspace_key(name) } else { first.clone() }
+    if key.is_empty() || first.is_empty() { fail invalid("invalid workspace name, see bw --help") }
+    let lock = std.sys.Fs.open("$store/.$key.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    // Path readers can coexist with status and with one another.
+    // An interrupted publication requires exclusive marker repair.
+    if verb == "path" {
+        std.sys.Fs.lock(lock, .SharedNonBlocking)?
+        if present(store, "$key/git-checkout")? {
+            std.sys.Fs.lock(lock, .Unlock)?
+            std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        }
+    } else { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? }
+    if verb == "stack" {
+        let parent_lock = std.sys.Fs.open("$store/.$first.lock", .ReadWriteCreateNoFollow)?
+        defer std.sys.Fs.close_quiet(move parent_lock)
+        std.sys.Fs.lock(parent_lock, .SharedNonBlocking)?
+        return linked_locked(base, store, name, args, lock, .None)?
+    }
+    // Give one fresh checkout a head start. Once it can start cloning
+    // packages, followers can prepare their Git worktrees in parallel.
+    if verb == "ready" && !existing && base.can_clone && !present(store, key)? && present(repo, "node_modules")? &&
+        std.sys.Fs.stat("$repo/node_modules")?.kind == .Dir {
+        let gate = std.sys.Fs.open("$store/.layout-v2.first.lock", .ReadWriteCreateNoFollow)?
+        defer std.sys.Fs.close_quiet(move gate)
+        if !first_turn(gate, 100)? {
+            // Configuration, hooks or the requested branch can change
+            // while waiting. Never silently substitute a different tip.
+            let current = launch_base(repo, program, args, selected)?
+            if (selected && current.target != base.target) || (!selected && current.head != base.head) {
+                fail invalid("revision changed while waiting for checkout. Retry from the main checkout.")
+            }
+            return linked_locked(current, store, name, args, lock, .None)?
+        }
+        return linked_locked(base, store, name, args, lock, .Some(gate))?
+    }
+    linked_locked(base, store, name, args, lock, .None)?
+}
+
+priv fn start_checkout(base: Repository, src: str, slot: str, args: Vec<str>, selected: bool) -> bool needs { std.sys.Env, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    if selected { open_revision(base, slot, args)?; true }
+    else { register(base, src, slot)? }
+}
+
+// The caller holds the descriptor for the operation. A shared lock
+// releases the entire waiting group at once. This is only a scheduling
+// hint, never an ownership check. The workspace lock remains mandatory.
+priv fn first_turn(guard: std.os.Fd, attempts: u64) -> bool needs { std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lock(guard, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => {
+            for _ in 0..attempts {
+                std.sys.Fs.lock(guard, .SharedNonBlocking) catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => {
+                        std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled { .. } => return false }
+                        continue
+                    },
+                    e => fail e,
+                }
+                break
+            }
+            return false
+        },
+        e => fail e,
+    }
+    true
+}
+
+// Elect one cold scanner when agents launch together. Wait briefly in
+// the background, then let hydration scan independently if the leader
+// stalled. A failed scan or a dead leader never certifies a layout.
+priv fn prefill_layout(modules: str, store: str) -> bool needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let guard = std.sys.Fs.open("$store/.layout-v2.prefill.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move guard)
+    if !first_turn(guard, 40)? || std.sys.Fs.exists("$store/.layout-v2")? { return false }
+    let _ = package_layout(modules, store, "")?
+    true
+}
+
+// Cold layout discovery is read-only and independent of Git registration.
+// Only prefill a missing cache. Hydration always revalidates every directory
+// after checkout hooks finish, and checks lockfiles before private cloning.
+priv fn stage_checkout(base: Repository, src: str, slot: str, args: Vec<str>, selected: bool, mut scanned: bool) -> bool needs { std.sys.Env, std.os.Libc, std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let modules = "$src/node_modules"
+    let store = home_for(src)
+    if args[0] == "ready" && !std.sys.Fs.exists("$store/.layout-v2")? && present(src, "node_modules")? &&
+        std.sys.Fs.stat(modules)?.kind == .Dir {
+        return scope {
+            let scan = fork { try prefill_layout(modules, store) }
+            let result = try start_checkout(base, src, slot, args, selected)
+            let attempted = std.tasks.Task.join_ok(move scan)
+            scanned = attempted.ok() ?? false
+            match result {
+                .Ok(ok) => ok,
+                .Err(e) => fail e,
+            }
+        }
+    }
+    start_checkout(base, src, slot, args, selected)?
+}
+
+priv fn linked_locked(base: Repository, store: str, name: str, args: Vec<str>, lock: std.os.Fd, leader: Option<view std.os.Fd>) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let repo = base.root
+    let verb = args[0]
+    let selected = (verb == "new" || verb == "ready") && args.len() == 4
+    let slot = "$store/${workspace_key(name)}"
+    let root = "$slot/project"
+    if std.sys.Fs.exists(slot)? {
+        if std.sys.Fs.stat(slot)?.kind != .Dir { fail invalid(slot) }
+        let image = std.sys.Fs.exists("$slot/volume.sparseimage")?
+        let complete = std.sys.Fs.exists("$slot/base")?
+        if image && selected { fail invalid("cannot retarget a frozen workspace") }
+        if image && complete { return image_task(repo, slot, args, false)? }
+        if image && verb == "recover" && std.sys.Fs.exists("$slot/starting")? {
+            let registered = worktree_git(base.program, repo, "", ["worktree", "list", "--porcelain", "-z"])?.split("\x00")
+            if registered.contains("worktree $slot/fs/project") {
+                let asleep = !mounted(slot)?
+                if asleep { attach(slot)? }
+                recover_checkout(repo, slot, name, true) catch {
+                    e => { if asleep { pause(slot)? }; fail e },
+                }
+                return 0
+            }
+        }
+        if !std.sys.Fs.exists(root)? && (verb == "new" || verb == "ready" || verb == "view" || verb == "batch" || verb == "run" || verb == "stack" || verb == "recover") {
+            if std.sys.Fs.exists("$slot/fs")? && mounted(slot)? { fail invalid("mounted workspace, inspect $slot") }
+            let registered = worktree_git(base.program, repo, "", ["worktree", "list", "--porcelain", "-z"])?.split("\x00")
+            if registered.contains("worktree $root") || registered.contains("worktree $slot/fs/project") {
+                fail invalid("Git still registers this workspace, inspect $slot")
+            }
+            // Git worktree removal leaves our sibling metadata behind.
+            // Never delete possible private files when freeing the old name.
+            preserve_setup(slot)?
+            if verb == "recover" { return 0 }
+        } else if verb == "recover" && !complete {
+            if !image && present(slot, "git-checkout")? {
+                recover_revision(base, slot, name)?
+                return 0
+            }
+            recover_checkout(repo, slot, name, false)?
+            return 0
+        }
+    }
+    let verified = false
+    let scanned = false
+    let fresh = !std.sys.Fs.exists(slot)?
+    if !std.sys.Fs.exists(slot)? {
+        if verb != "view" && verb != "batch" && verb != "new" && verb != "stack" && verb != "run" && verb != "ready" { fail invalid(name) }
+        let head = base.head
+        if !selected && head.is_empty() && verb != "stack" { fail invalid("Workspace changed during launch. Retry from a committed base.") }
+        if !selected && verb != "view" && verb != "batch" && verb != "stack" && std.sys.Fs.exists("$store/.image-${head.trim()}")? {
+            launch_image(repo, slot, args, head.trim())?
+            return image_task(repo, slot, args, true)?
+        }
+        let src = if verb == "stack" {
+            let parent = "$store/${workspace_key(args[1])}"
+            let project = "$parent/project"
+            if std.sys.Fs.stat(parent)?.kind != .Dir || present(parent, ".retiring")? || std.sys.Fs.exists("$parent/.borrow")? { fail invalid(parent) }
+            check_branch(repo, project, slot_branch(parent, args[1])?)?
+            project
+        } else { repo.clone() }
+        std.sys.Fs.create_dir_mode(slot, 448)?
+        verified = stage_checkout(base, src, slot, args, selected, mut scanned) catch {
+            e => {
+                // Only remove our own temporary files before registration.
+                // A linked folder may already contain non-recoverable work.
+                if !std.sys.Fs.exists(root)? { cleanup(slot) }
+                else if std.sys.Fs.exists("$slot/git-checkout")? {
+                    std.sys.Stdio.eprintln("bloodwork: inspect $root and any failed Git hooks. For a clean, idle checkout use bw recover $name --idle")
+                }
+                fail e
+            },
+        }
+    } else if std.sys.Fs.stat(slot)?.kind != .Dir || std.sys.Fs.stat(root)?.kind != .Dir || !std.sys.Fs.exists("$slot/base")? || verb == "stack" { fail invalid(slot) }
+    if !verified { let _ = verified_oid(std.sys.Fs.read("$slot/base")?)? }
+    if verb == "recover" || verb == "usage" { check_owner(repo, root)? }
+    else if !verified { verify_branch(base, root, slot_branch(slot, name)?)? }
+    // The base is published before removing the checkout marker. If
+    // interrupted in between, verify ownership before finishing cleanup.
+    if !fresh && present(slot, "git-checkout")? && !present(slot, "starting")? {
+        let branch = slot_branch(slot, name)?
+        verify_branch(base, root, branch)?
+        let _ = verify_checkout_marker(base, slot, branch)?
+        std.sys.Fs.remove("$slot/git-checkout")?
+        if verb == "recover" && !present(slot, ".borrow")? {
+            std.sys.Stdio.write_out("$root\n")?
+            return 0
+        }
+    }
+    if selected && !fresh {
+        if args[2] == "--branch" {
+            if args[3] != slot_branch(slot, name)? { fail invalid("workspace already uses another branch") }
+        } else if selected_commit(base, args[2], args[3])?.tip != read_marker("$slot/base")? || slot_branch(slot, name)? != name {
+            fail invalid("workspace already uses another starting point")
+        }
+    }
+    if present(slot, ".retiring")? {
+        if verb != "recover" || present(slot, ".borrow")? { fail invalid("interrupted removal, inspect $slot and use bw recover $name --idle") }
+        restore_packages(base, slot, name)?
+        std.sys.Stdio.write_out("$root\n")?
+        return 0
+    }
+    if verb == "recover" { recover_view(repo, slot)?; return 0 }
+    if std.sys.Fs.exists("$slot/.borrow")? {
+        std.sys.Stdio.eprintln("bloodwork: interrupted dependency view. Stop all workspace processes, then use bw recover $name --idle. Inspect $slot if recovery fails.")
+        fail invalid(slot)
+    }
+    if verb == "remove" { remove_workspace(base, slot, args, lock)?; return 0 }
+    if verb == "new" || verb == "path" || verb == "stack" { std.sys.Stdio.write_out("$root\n")?; return 0 }
+    if verb == "cool" { cool_linked(root, slot, args.len() == 3)?; return 0 }
+    if verb == "usage" {
+        usage(root)?
+        if std.sys.Fs.exists("$slot/.node-compile")? {
+            if std.sys.Fs.stat("$slot/.node-compile")?.kind != .Dir { fail invalid(slot) }
+            std.sys.Stdio.write_out("private Node cache (logical bytes)\t${check_cache("$slot/.node-compile", std.sys.Fs.stat(root)?.dev)?}\n")?
+        }
+        return 0
+    }
+    if verb == "review" || verb == "merge" { return integrate(verb, repo, root, std.sys.Fs.read("$slot/base")?)? }
+    // A lost inventory must never turn a linked workspace into a
+    // dependency-free run. Frozen and standalone snapshots have other rules.
+    if std.sys.Fs.stat("$slot/modules")?.kind != .File { fail invalid(slot) }
+    if verb == "view" || verb == "batch" { return view(repo, store, slot, args)? }
+    if verb != "run" && verb != "ready" { fail invalid(verb) }
+    let command = expanded_args(repo, store, args)
+    // Queue only first-time writable checkouts with a single package root.
+    // Hooks, frozen slots, reopens and source-only work keep their own paths.
+    if fresh && verb == "ready" && base.can_clone && read_marker("$slot/modules")? == "node_modules\x00" &&
+        std.sys.Fs.exists("$store/.layout-v2")? {
+        let marker = read_marker("$slot/base")?
+        let turn = std.sys.Fs.open("$store/.layout-v2.publish.lock", .ReadWriteCreateNoFollow) catch {
+            std.sys.IoError { .. } => {
+                release_turn(leader)
+                verify_publisher(base, store, slot, name, args, marker)?
+                return execute_in(repo, slot, command, .None, scanned)?
+            },
+        }
+        defer std.sys.Fs.close_quiet(move turn)
+        let waited = publish_turn(turn, leader)
+        if waited { verify_publisher(base, store, slot, name, args, marker)? }
+        return execute_in(repo, slot, command, .Some(turn), scanned)?
+    }
+    execute_in(repo, slot, command, .None, scanned)?
+}
+
+// Never publish to a different checkout or silently adopt packages that
+// appeared during a wait. Hydration checks the installation layout and
+// lockfiles again under the workspace lock.
+priv fn verify_publisher(base: Repository, store: str, slot: str, name: str, args: Vec<str>, marker: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let root = "$slot/project"
+    let expected = if args.len() == 4 && args[2] == "--branch" { args[3].clone() } else { name.clone() }
+    let head = if args.len() == 4 { base.target.clone() } else { base.head.clone() }
+    if std.sys.Fs.stat(store)?.kind != .Dir || std.sys.Fs.stat(slot)?.kind != .Dir ||
+        std.sys.Fs.stat(root)?.kind != .Dir || read_marker("$slot/base")? != marker ||
+        slot_branch(slot, name)? != expected || read_marker("$slot/modules")? != "node_modules\x00" ||
+        std.sys.Fs.stat("$slot/origin")?.kind != .Dir || present(slot, ".borrow")? ||
+        present(slot, "complete")? || present(slot, ".hydrating")? || present(root, "node_modules")? {
+        fail invalid("workspace changed while waiting. Inspect $slot")
+    }
+    check_transfer(base, root, expected, head)?
+}
+
+// These two scheduling locks are optional. The caller still closes the
+// descriptor on every exit. The independent workspace lock stays exclusive.
+priv fn release_turn(turn: Option<view std.os.Fd>) needs { std.sys.Fs } {
+    if turn is .Some(guard) {
+        std.sys.Fs.lock(guard, .Unlock) catch { std.sys.IoError { .. } => return }
+    }
+}
+
+// APFS can queue a second directory clone ahead of the first agent's
+// rename. Give each agent time to publish its own tree. A suspended
+// process must not prevent other agents from opening. Revalidate on any
+// wait, including a timeout or an unavailable scheduling lock.
+// Update only the empty scheduler file via its open descriptor. A change
+// indicates a different agent got a turn, never that its checkout is safe.
+priv fn publish_turn(turn: std.os.Fd, leader: Option<view std.os.Fd>) -> bool needs { std.tasks.Tasks, std.sys.Fs } {
+    let last = std.sys.Fs.stat_fd(turn) catch { std.sys.IoError { .. } => { release_turn(leader); return true } }
+    if last.kind != .File || last.len != 0 || last.nlink != 1 { release_turn(leader); return true }
+    let idle: u64 = 0
+    for i in 0..800 {
+        std.sys.Fs.lock(turn, .ExclusiveNonBlocking) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if i == 0 { release_turn(leader) }
+                idle += 1
+                if idle % 20 == 0 {
+                    let current = std.sys.Fs.stat_fd(turn) catch { std.sys.IoError { .. } => return true }
+                    if current.modified.ns != last.modified.ns {
+                        last = current
+                        idle = 0
+                    } else if idle >= 120 { return true }
+                }
+                std.tasks.sleep(std.time.millis(4)) catch { std.tasks.Cancelled { .. } => return true }
+                continue
+            },
+            std.sys.IoError { .. } => { if i == 0 { release_turn(leader) }; return true },
+        }
+        if i == 0 { release_turn(leader); return false }
+        let owned = std.sys.Fs.stat_fd(turn) catch { std.sys.IoError { .. } => return true }
+        if owned.nlink != 1 || owned.len != 0 { return true }
+        std.sys.Fs.set_times_fd(turn, .Omit, .Now) catch { std.sys.IoError { .. } => return true }
+        return true
+    }
+    true
+}
+
+priv fn expanded_args(repo: str, store: str, args: Vec<str>) -> Vec<str> {
+    let name = args[1]
+    let verb = args[0]
+    let expanded = Vec.new<str>()
+    expanded.push(verb.clone())
+    expanded.push(repo.clone())
+    expanded.push(store.clone())
+    expanded.push(name.clone())
+    for i in 2..args.len() { expanded.push(args[i].clone()) }
+    expanded
+}
+
+priv fn project_command(args: Vec<str>) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, Darwin } {
+    linked(args) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => {
+            std.sys.Stdio.eprintln("bloodwork: workspace busy, retry after the current command finishes")
+            1
+        },
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bloodwork: could not complete ${args[0]} at $path")
+            1
+        },
+    }
+}
+
+
+// A user may already have left ordinary untracked notes in the
+// project. Never transfer extras from the staging directory, or adopt
+// ignored files, private configuration or unexpected directories.
+priv fn recovery_extras(root: str, files: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if !git(root, ["--work-tree=$files", "ls-files", "--others", "--directory", "-z"])?.is_empty() {
+        fail invalid("inspect unexpected files in $files before recovery")
+    }
+    if !git(root, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?.is_empty() {
+        fail invalid("inspect ignored files in $root before recovery")
+    }
+    for path in git(root, ["ls-files", "--others", "--directory", "-z"])?.split("\x00") {
+        if path.ends_with("/") { fail invalid("inspect untracked directory in $root before recovery") }
+        for part in path.split("/") {
+            if local_only(part) || std.text.ascii_lower_str(part) == "node_modules" {
+                fail invalid("inspect private files in $root before recovery")
+            }
+        }
+    }
+}
+
+// Only finish a known clean launch on its original branch and index.
+// Never reset a registered checkout or overwrite a path the agent created.
+priv fn recover_checkout(repo: str, slot: str, name: str, frozen: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let root = if frozen { "$slot/fs/project" } else { "$slot/project" }
+    let branch = slot_branch(slot, name)?
+    check_branch(repo, root, branch)?
+    let head = verified_oid(std.sys.Fs.read("$slot/starting")?)?
+    let expected = Repository { root: repo.clone(), program: "git", head: head.clone() }
+    let files = if frozen { "$slot/fs/files" } else { "$slot/files" }
+    if git(root, ["rev-parse", "HEAD"])?.trim() != head || std.sys.Fs.stat(files)?.kind != .Dir { fail invalid(slot) }
+    if !frozen && (std.sys.Fs.stat("$slot/modules")?.kind != .File || std.sys.Fs.stat("$slot/origin")?.kind != .Dir) { fail invalid(slot) }
+    // A kill during --no-checkout can precede index publication. Only
+    // initialise a missing index, leaving any staged work or lock untouched.
+    let admin = if frozen { registered_admin(repo, root)? } else { unlocked_admin(expected, root, branch)? }
+    if admin.is_empty() || present(admin, "index.lock")? { fail invalid(slot) }
+    if !present(admin, "index")? { initial_index(expected, root, admin, head)? }
+    if std.sys.Fs.stat("$admin/index")?.kind != .File { fail invalid(admin) }
+    let _ = git(root, ["diff", "--cached", "--quiet", "HEAD", "--"])?
+    if !frozen { recovery_extras(root, files)? }
+    resume_files(files, root)?
+    if !frozen {
+        if !compare_contents(root, admin, Comparison { revision: head.clone(), checkout: true })? {
+            fail invalid("inspect changes in $root before recovery")
+        }
+    }
+    check_transfer(expected, root, branch, head)?
+    publish_entry("$slot/starting", "$slot/base")?
+    std.sys.Stdio.write_out("$root\n")?
+}
+
+priv fn resume_files(files: str, root: str) needs { std.sys.Fs, Darwin } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(files)? {
+        if present(root, entry.name)? { fail invalid(entry.name) }
+    }
+    for entry in std.sys.Fs.list(files)? {
+        publish_entry("$files/${entry.name}", "$root/${entry.name}")?
+    }
+}

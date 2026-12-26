@@ -1,0 +1,169 @@
+namespace bloodwork
+
+// Linked checkouts and submodules can use a gitfile. Bare repositories
+// lack .git entirely. Leave nested projects to their owners.
+priv fn repository_data(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    present(dir, ".git")? || (present(dir, "HEAD")? && (present(dir, "objects")? || present(dir, "commondir")?))
+}
+
+// Check each distinct ancestor once. A formerly tracked directory may
+// have become a link to a deeper tree, or directly into a cache.
+priv fn protect_cache_path(path: str, device: u64, targets: Set<u64>, mut seen: Set<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let current = path.clone()
+    while current != "/" && !seen.contains(current) {
+        let _ = seen.insert(current.clone())
+        let info = std.sys.Fs.stat(current) catch {
+            std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .NotDir, .. } => return,
+            e => fail e,
+        }
+        if info.dev == device && targets.contains(info.inode) {
+            fail invalid("tracked path inside cache at $current. Move the cache out of the checkout before cleaning")
+        }
+        if info.kind == .Symlink {
+            current = std.sys.Fs.resolve(current) catch {
+                std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .NotDir, .. } => return,
+                e => fail e,
+            }
+        } else { current = std.path.parent(current) ?? "/" }
+    }
+}
+
+// Protect both staged additions and files staged for deletion. Compare
+// directory identities to handle spelling and normalization on APFS.
+priv fn verify_cache_paths(root: str, paths: Vec<str>, linked: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let targets = Set.new<u64>()
+    for path in paths {
+        let _ = targets.insert(std.sys.Fs.stat(path)?.inode)
+    }
+    if targets.is_empty() { return }
+    if !present(root, ".git")? {
+        if linked { fail invalid("missing Git registration at $root") }
+        return
+    }
+    let meta = git(root, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-path", "index", "--revs-only", "HEAD"])?.split("\n")
+    if (meta.len() != 4 && meta.len() != 5) || meta[0] != root || !meta[1].starts_with("/") || meta[2] != std.path.join(meta[1], "index") ||
+        std.sys.Fs.stat(meta[2])?.kind != .File || present(meta[1], "index.lock")? {
+        fail invalid("cannot verify Git index for $root")
+    }
+    let args: Vec<str> = ["--no-optional-locks", "--no-replace-objects", "-c", "core.fsmonitor=false", "ls-files", "--cached", "-z"]
+    if meta.len() == 5 {
+        args.push("--with-tree=HEAD")
+    } else {
+        // An explicit snapshot can have an index before its first commit.
+        // Only a confirmed missing branch permits an index-only check.
+        let branch = git(root, ["symbolic-ref", "HEAD"])?.trim().clone()
+        if !branch.starts_with("refs/heads/") { fail invalid(root) }
+        let probe = std.sys.command("git")
+        probe.args = ["-C", root.clone(), "show-ref", "--exists", branch.clone()]
+        probe.timeout_ns = 10000000000
+        if !(std.sys.Process.run_status(probe)?.status is .Code { code: 2 }) { fail invalid(root) }
+    }
+    let tracked = git(root, move args)?
+    if !tracked.is_empty() && !tracked.ends_with("\x00") { fail invalid(root) }
+    let device = std.sys.Fs.stat(root)?.dev
+    let seen = Set.new<str>()
+    let _ = seen.insert(root.clone())
+    for item in tracked.split("\x00") {
+        if item.is_empty() { continue }
+        let current = root.clone()
+        for part in item.split("/") {
+            current = std.path.join(current, part)
+            if !seen.contains(current) { protect_cache_path(current, device, targets, mut seen)? }
+        }
+    }
+}
+
+// Only these two rebuildable directories are considered. Both are excluded
+// from the input snapshot. Build products and static page data stay in place.
+priv fn check_cache(dir: str, device: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if repository_data(dir)? { fail invalid("repository inside cache at $dir") }
+    let total: u64 = 0
+    for entry in std.sys.Fs.list(dir)? {
+        let child = std.path.join(dir, entry.name)
+        let meta = std.sys.Fs.stat(child)?
+        if meta.dev != device { fail invalid(child) }
+        match meta.kind {
+            .Dir => { total += check_cache(child, device)? },
+            .File => { total += meta.len },
+            _ => fail invalid(child),
+        }
+    }
+    total
+}
+
+priv fn locate_caches(dir: str, device: u64, mut paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind != .Dir || entry.name == "node_modules" { continue }
+        let child = std.path.join(dir, entry.name)
+        if std.sys.Fs.stat(child)?.dev != device || repository_data(child)? { continue }
+        if entry.name == ".next" || entry.name == ".turbo" {
+            let cache = "$child/cache"
+            if !std.sys.Fs.exists(cache)? { continue }
+            let meta = std.sys.Fs.stat(cache)?
+            if meta.kind != .Dir || meta.dev != device { fail invalid(cache) }
+            if entry.name == ".next" && repository_data(cache)? { continue }
+            let path = if entry.name == ".next" { "$cache/turbopack" } else { cache.clone() }
+            if !std.sys.Fs.exists(path)? { continue }
+            let info = std.sys.Fs.stat(path)?
+            if info.kind != .Dir || info.dev != device { fail invalid(path) }
+            paths.push(move path)
+        } else if !local_only(entry.name) {
+            locate_caches(child, device, mut paths)?
+        }
+    }
+}
+
+priv fn cool(root: str, discard_caches: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    cool_linked(root, "", discard_caches)?
+}
+
+priv fn cool_linked(root: str, slot: str, discard_caches: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let paths = Vec.new<str>()
+    let device = std.sys.Fs.stat(root)?.dev
+    if !slot.is_empty() && std.sys.Fs.exists("$slot/.node-compile")? {
+        let info = std.sys.Fs.stat("$slot/.node-compile")?
+        if info.kind != .Dir || info.dev != device { fail invalid(slot) }
+        paths.push("$slot/.node-compile")
+    }
+    locate_caches(root, device, mut paths)?
+    verify_cache_paths(root, paths, !slot.is_empty())?
+    let total: u64 = 0
+    for path in paths {
+        let bytes = check_cache(path, device)?
+        total += bytes
+        std.sys.Stdio.write_out("$bytes\t$path\n")?
+    }
+    std.sys.Stdio.write_out("logical bytes\t$total\n")?
+    if discard_caches {
+        for path in paths { std.sys.Fs.remove_tree(path)? }
+    }
+}
+
+// APFS counts data private to each file. This is not the free space a
+// deletion would recover. Directory records and shared extents are separate.
+priv fn get_usage(dir: str, device: u64, packages: bool, mut totals: [u64]) needs { std.sys.Fs, Darwin } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, entry.name)
+        let meta = std.sys.Fs.stat(path)?
+        if meta.dev != device { fail invalid(path) }
+        match meta.kind {
+            .Dir => get_usage(path, device, packages || entry.name == "node_modules", mut totals)?,
+            .File => {
+                let i = if packages { 0 } else { 3 }
+                totals[i] += 1
+                totals[i + 1] += meta.len
+                totals[i + 2] += private_bytes(path)?
+            },
+            .Symlink => {},
+            .Other => fail invalid(path),
+        }
+    }
+}
+
+priv fn usage(root: str) needs { std.sys.Fs, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let totals: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    get_usage(root, std.sys.Fs.stat(root)?.dev, false, mut totals)?
+    std.sys.Stdio.write_out("project files\tcount\tlogical_bytes\tprivate_data_bytes\n")?
+    std.sys.Stdio.write_out("node_modules\t${totals[0]}\t${totals[1]}\t${totals[2]}\n")?
+    std.sys.Stdio.write_out("other\t${totals[3]}\t${totals[4]}\t${totals[5]}\n")?
+}

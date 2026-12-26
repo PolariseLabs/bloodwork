@@ -1,0 +1,801 @@
+namespace bloodwork
+
+// Use Bun's own resolver for explicit test files. This read-only planner
+// returns package paths. Blood owns every copy and the workspace lifecycle.
+priv fn planner() -> str {
+    r#"import fs from 'node:fs';
+import path from 'node:path';
+import { isBuiltin } from 'node:module';
+const [src, slot, ...tests] = process.argv.slice(1);
+const root = path.join(slot, 'project');
+const modules = fs.readFileSync(path.join(slot,'modules'),'utf8').split(String.fromCharCode(0)).filter(Boolean);
+const copies = new Set();
+const scanned = new Set();
+const compiler = new Bun.Transpiler({loader:'tsx',target:'bun'});
+const inside = (base,p) => p.startsWith(base + '/');
+const exists = p => fs.lstatSync(p,{throwIfNoEntry:false}) !== undefined;
+
+function visit(file) {
+  if (scanned.has(file)) return;
+  scanned.add(file);
+  if (!/\.[cm]?[jt]sx?$/.test(file)) return;
+  const cwd = path.dirname(file);
+  const code = fs.readFileSync(file, 'utf8');
+  // A computed import cannot be planned statically. Expand before running
+  // user code so a failing command never has to be replayed.
+  if (/\b(?:import|require)(?:\.resolve)?\s*\((?!\s*['"])/.test(code)) throw Error('computed import');
+  for (const item of compiler.scanImports(code)) {
+    const spec = item.path;
+    if (isBuiltin(spec) || spec.startsWith('bun:') || spec === 'bun') continue;
+    let next;
+    try {
+      next = Bun.resolveSync(spec, cwd);
+    } catch {
+      if (!inside(root,file)) throw Error('unresolved import');
+      next = Bun.resolveSync(spec, path.join(src,path.relative(root,cwd)));
+    }
+    if (inside(src,next)) {
+      const rel = path.relative(src,next);
+      const pkg = rel.match(/^(.*?node_modules\/(?:@[^/]+\/)?[^/]+)/);
+      if (pkg) copies.add(pkg[1]);
+      else next = path.join(root,rel);
+    }
+    if (inside(root,next) || inside(src,next)) visit(next);
+    else throw Error('external module');
+  }
+}
+
+let full = tests.length === 0;
+if (!full) {
+  try {
+    for (const name of tests) {
+      const file = path.resolve(root,name);
+      if (!inside(root,file) || !fs.statSync(file).isFile()) throw Error('non-file selector');
+      visit(file);
+    }
+  } catch {
+    full = true;
+    copies.clear();
+  }
+}
+
+function collect(dir) {
+  const existing = path.join(root,dir);
+  if (full && !exists(existing)) { copies.add(dir); return; }
+  for (const entry of fs.readdirSync(path.join(src,dir),{withFileTypes:true})) {
+    const name = entry.name;
+    const rel = dir + '/' + name;
+    if (exists(path.join(root,rel))) {
+      if (entry.isDirectory() && name.startsWith('@')) collect(rel);
+      continue;
+    }
+    if (full || entry.isSymbolicLink()) copies.add(rel);
+    else if (entry.isDirectory() && name.startsWith('@')) collect(rel);
+  }
+}
+for (const dir of modules) collect(dir);
+
+process.stdout.write([full ? 'full' : 'partial',...copies,'end'].join(String.fromCharCode(0)));"#
+}
+
+// Give the command for the same store, even when the caller launched an
+// explicit snapshot from a Git repository with its own linked worktrees.
+priv fn install_hint(slot: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let store = std.path.parent(slot) ?? ""
+    let key = std.path.file_name(slot) ?? ""
+    if present(store, "format")? && std.sys.Fs.stat("$store/format")?.kind == .File {
+        return "bw run SOURCE STORE $key -- <manager> install"
+    }
+    if key == ".copying" { return "a fresh snapshot after the source installation is stable" }
+    let workspace = if key == "fs" && present(store, "volume.sparseimage")? { slot_name(store)? } else { slot_name(slot)? }
+    "bw run $workspace -- <manager> install"
+}
+
+// A service can own its install or share a lockfile with siblings.
+// Inspect only the ancestors of recorded roots, never the packages.
+priv fn lock_parents(slot: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs = Vec.new<str>()
+    if !present(slot, "modules")? { return dirs }
+    let inventory = read_marker("$slot/modules")?
+    if !inventory.contains("/node_modules") { return dirs }
+    let seen = Set.new<str>()
+    for rel in inventory.split("\x00") {
+        if rel.is_empty() || rel == "node_modules" { continue }
+        if !rel.ends_with("/node_modules") || rel.starts_with("/") { fail invalid(rel) }
+        let dir = std.path.parent(rel) ?? fail invalid(rel)
+        loop {
+            if seen.contains(dir) { break }
+            let _ = seen.insert(dir.clone())
+            dirs.push(dir.clone())
+            if !dir.contains("/") { break }
+            dir = std.path.parent(dir) ?? fail invalid(dir)
+        }
+    }
+    dirs.sort()
+    dirs
+}
+
+priv fn nested_stamp(root: str, dirs: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stamp = ""
+    for dir in dirs {
+        if !present(root, dir)? { continue }
+        if std.sys.Fs.stat("$root/$dir")?.kind != .Dir { fail invalid(dir) }
+        for name in ["bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"] {
+            let rel = "$dir/$name"
+            let path = "$root/$rel"
+            if !std.sys.Fs.exists(path)? { continue }
+            if std.sys.Fs.stat(path)?.kind != .File { fail invalid(path) }
+            let bytes = std.sys.Fs.read(path)?
+            stamp.push("${std.hash.xxh64(bytes.view_of(), 0)} ${std.json.encode(rel)}\n")
+        }
+    }
+    stamp
+}
+
+// Every path is JSON quoted, so even names containing newlines form
+// one record. Report an added, changed or removed path without exposing
+// the hash. Only a mismatch needs this extra lookup.
+priv fn changed_service(saved: str, current: str) -> str {
+    let old = saved.split("\n")
+    let now = current.split("\n")
+    let initial = package_lookup(old)
+    for line in now {
+        if initial.contains(line) { continue }
+        let i = line.find(" ") catch { std.NotFound => continue }
+        return line[i + 1..line.len()].clone()
+    }
+    let latest = package_lookup(now)
+    for line in old {
+        if latest.contains(line) { continue }
+        let i = line.find(" ") catch { std.NotFound => continue }
+        return line[i + 1..line.len()].clone()
+    }
+    "nested installation"
+}
+
+// A successful package-manager run updates the private stamp only.
+priv fn pin_nested(slot: str, root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs = lock_parents(slot)?
+    if dirs.is_empty() { return }
+    let saved = "$slot/origin/.nested-locks"
+    // A selected branch can replace an installed directory with a
+    // symlink or a plain file. Keep source-only checkouts usable, but
+    // never adopt a new baseline after an unreadable inventory.
+    let stamp = nested_stamp(root, dirs) catch { std.sys.IoError { .. } => "unavailable" }
+    if present("$slot/origin", ".nested-locks")? {
+        if read_marker(saved)? != "nested-1\n$stamp" { fail invalid(saved) }
+    } else if !stamp.is_empty() {
+        std.sys.Fs.write_atomic(saved, std.bytes.of_str("nested-1\n$stamp").view_of())?
+    }
+}
+
+priv fn verify_locks(repo: str, slot: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let root = "$slot/project"
+    for name in ["bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"] {
+        let stored = "$slot/origin/$name"
+        for file in ["$repo/$name", "$root/$name"] {
+            if std.sys.Fs.exists(stored)? != std.sys.Fs.exists(file)? || (std.sys.Fs.exists(file)? && !same(stored, file)?) {
+                let hint = install_hint(slot)?
+                std.sys.Stdio.eprintln("bloodwork: lockfile changed. To record a private install for ready, use $hint")
+                fail invalid(file)
+            }
+        }
+    }
+    let dirs = lock_parents(slot)?
+    if dirs.is_empty() { return }
+    // Standalone snapshots contain a full source copy in origin.
+    let saved = if present(slot, "base")? || slot.ends_with("/.copying") {
+        if present("$slot/origin", ".nested-locks")? {
+            let record = read_marker("$slot/origin/.nested-locks")?
+            if !record.starts_with("nested-1\n") { fail invalid("$slot/origin/.nested-locks") }
+            record[9..record.len()].clone()
+        } else { "" }
+    } else { nested_stamp("$slot/origin", dirs)? }
+    let source = nested_stamp(repo, dirs)?
+    let local = nested_stamp(root, dirs)?
+    if source != saved || local != saved {
+        let path = changed_service(saved, if source != saved { source } else { local })
+        if slot.ends_with("/.copying") {
+            std.sys.Stdio.eprintln("bloodwork: nested lockfile changed at $path. Check the source installation in $repo before freezing again.")
+        } else {
+            std.sys.Stdio.eprintln("bloodwork: nested lockfile changed or has no recorded baseline at $path. No packages copied. Use your package manager directly under $root. A service install does not enable ready. For ready, open a fresh workspace from a matching installation.")
+        }
+        fail invalid(path)
+    }
+}
+
+priv fn lock_stamp(slot: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stamp = "locks-1\n"
+    for name in ["bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"] {
+        let path = "$slot/project/$name"
+        if std.sys.Fs.exists(path)? {
+            if std.sys.Fs.stat(path)?.kind != .File { fail invalid(path) }
+            let bytes = std.sys.Fs.read(path)?
+            stamp.push("$name ${std.hash.xxh64(bytes.view_of(), 0)}\n")
+        }
+    }
+    stamp
+}
+
+// A successful install can remove roots. Record the ones it actually
+// left behind. Recheck every managed path, including the top-level path
+// even when the original checkout had no dependency installation.
+priv fn private_roots(slot: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "$slot/project"
+    let inventory = if present(slot, "modules")? { read_marker("$slot/modules")? } else { "" }
+    let actual = ""
+    let paths = inventory.split("\x00")
+    if !paths.contains("node_modules") { paths.push("node_modules") }
+    for rel in paths {
+        if rel.is_empty() { continue }
+        if rel != "node_modules" && !rel.ends_with("/node_modules") { fail invalid(rel) }
+        if present(root, rel)? {
+            if std.sys.Fs.stat("$root/$rel")?.kind != .Dir { fail invalid("expected a private directory at $root/$rel") }
+            actual.push("$rel\x00")
+        }
+    }
+    actual
+}
+
+// Older releases stored only the root lock stamp. Keep the nested
+// baseline in its own field so reading or updating the root stamp never
+// certifies a service installation. Package paths end in node_modules.
+priv fn service_field(saved: Vec<str>) -> str {
+    if saved.len() > 1 && saved[1].starts_with("services-1\n") && saved[1].ends_with("\n") { return saved[1].clone() }
+    ""
+}
+
+priv fn package_state(slot: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let roots = private_roots(slot)?
+    if !present(slot, "complete")? {
+        if !roots.is_empty() { return "local" }
+        if !present(slot, "modules")? { return "unknown" }
+        if std.sys.Fs.stat("$slot/modules")?.len == 0 { return "none" }
+        return "on-demand"
+    }
+    let saved = read_marker("$slot/complete")?.split("\x00")
+    if saved.is_empty() || (saved[0] != "1" && !saved[0].starts_with("locks-1\n")) { fail invalid("$slot/complete") }
+    // Hoisting or removing a workspace can legitimately remove nested
+    // directories. Check them when present, never recreate them. Old
+    // markers held only the lock stamp, so use their original inventory.
+    let expected = if saved.len() == 1 && present(slot, "modules")? {
+        read_marker("$slot/modules")?.split("\x00").contains("node_modules")
+    } else { saved.contains("node_modules") }
+    if expected && !roots.split("\x00").contains("node_modules") { return "missing" }
+    if saved[0] != "1" && saved[0] != lock_stamp(slot)? { return "lock-changed" }
+    let nested = nested_stamp("$slot/project", lock_parents(slot)?)?
+    let field = service_field(saved)
+    if field.is_empty() {
+        if !nested.is_empty() { return "private-unverified" }
+    } else if field != "services-1\n$nested" { return "service-lock-changed" }
+    "private"
+}
+
+priv fn mark_complete(slot: str, installed: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // An explicit package-manager install can intentionally link a path
+    // outside the checkout. Do not label those links as Bloodwork copies.
+    let origin = if installed { "manager-1" } else { "link-check-1" }
+    let field = ""
+    if installed {
+        // The root command may know nothing about an independent service.
+        if present(slot, "complete")? { field = service_field(read_marker("$slot/complete")?.split("\x00")) }
+    } else {
+        let dirs = lock_parents(slot)?
+        if !dirs.is_empty() { field = "services-1\n${nested_stamp("$slot/project", dirs)?}" }
+    }
+    let extra = if field.is_empty() { "" } else { "$field\x00" }
+    let marker = "${lock_stamp(slot)?}\x00$extra${private_roots(slot)?}${origin}\x00"
+    std.sys.Fs.write_atomic("$slot/complete", std.bytes.of_str(marker).view_of())?
+}
+
+// Older versions checked package links only at the source. Inspect the
+// actual private installation once before reusing it. Never replace user
+// data or acknowledge an updated lockfile as part of this migration.
+priv fn check_private_links(project: str, rel: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for child in std.sys.Fs.list("$project/$rel")? {
+        match child.kind {
+            .Dir => check_private_links(project, "$rel/${child.name}")?,
+            .Symlink => {
+                let walk = LinkWalk {}
+                let path = "$project/$rel/${child.name}"
+                let _ = follow_package(project, project, Set.new<str>(), rel, std.sys.Fs.read_link(path)?, mut walk) catch {
+                    std.sys.IoError { .. } => fail invalid("inspect private dependency link at $path"),
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn upgrade_packages(slot: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let prior = read_marker("$slot/complete")?
+    if prior.ends_with("\x00link-check-1\x00") || prior.ends_with("\x00manager-1\x00") { return }
+    let roots = private_roots(slot)?
+    for rel in roots.split("\x00") {
+        if rel.is_empty() { continue }
+        check_private_links("$slot/project", rel) catch {
+            e => {
+                let hint = install_hint(slot)?
+                std.sys.Stdio.eprintln("bloodwork: older install at $slot/project. Fix unexpected links before retrying. If the link is intentional, review your changes first and record a fresh install with $hint.")
+                fail e
+            },
+        }
+    }
+    let marker = "${prior.split("\x00")[0]}\x00${roots}link-check-1\x00"
+    std.sys.Fs.write_atomic("$slot/complete", std.bytes.of_str(marker).view_of())?
+}
+
+// Never traverse an agent-created symlink while filling a missing package.
+// Preserve existing directories, including local dependency edits.
+priv fn hydrate(src: str, slot: str, tests: Vec<str>, turn: Option<view std.os.Fd>, scanned: bool) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let state = package_state(slot)?
+    if state == "missing" {
+        let hint = install_hint(slot)?
+        fail invalid("missing $slot/project/node_modules. Restore it or run $hint to record a new installation")
+    }
+    if state == "private" || state == "lock-changed" || state == "private-unverified" || state == "service-lock-changed" {
+        upgrade_packages(slot)?
+    }
+    if state == "private-unverified" || state == "service-lock-changed" {
+        let field = service_field(read_marker("$slot/complete")?.split("\x00"))
+        let path = changed_service(field, nested_stamp("$slot/project", lock_parents(slot)?)?)
+        if state == "private-unverified" {
+            std.sys.Stdio.eprintln("bloodwork: private packages retained. No recorded baseline for $path. Check the service installation directly.")
+        } else {
+            std.sys.Stdio.eprintln("bloodwork: nested lockfile changed at $path since the private copy. Check the service with its package manager. The comparison uses the original copy even after a root install.")
+        }
+        return
+    }
+    if state == "lock-changed" {
+        let hint = install_hint(slot)?
+        std.sys.Stdio.eprintln("bloodwork: lockfile changed since private packages were loaded. To refresh packages and record the new lockfile, use $hint")
+        return
+    }
+    if state == "private" || state == "none" || state == "unknown" { return }
+    if !present(slot, "modules")? || std.sys.Fs.stat("$slot/modules")?.len == 0 { return }
+    verify_locks(src, slot)?
+    // A complete, validated installation needs no resolver. Reuse only the
+    // directory layout, never the bytes of a prior private installation.
+    if tests.is_empty() && std.sys.Fs.exists("$slot/base")? && read_marker("$slot/modules")? == "node_modules\x00" &&
+        !present("$slot/project", "node_modules")? && !std.sys.Fs.exists("$slot/.hydrating")? &&
+        std.sys.Fs.stat("$src/node_modules")?.kind == .Dir &&
+        // A completed scan without a usable inventory needs the filtering
+        // walk. A timed-out follower still gets its own chance to scan.
+        (!scanned || std.sys.Fs.exists("${home_for(src)}/.layout-v2")?) &&
+        package_layout("$src/node_modules", home_for(src), "$slot/project")? {
+        let stage = "$slot/.hydrating"
+        std.sys.Fs.create_dir_mode(stage, 448)?
+        defer cleanup(stage)
+        std.sys.Fs.write_atomic("$stage/.owner", std.bytes.of_str("bloodwork-hydration-1").view_of())?
+        clone_entry("$src/node_modules", "$stage/node_modules")?
+        if present("$slot/project", "node_modules")? { fail invalid(slot) }
+        publish_entry("$stage/node_modules", "$slot/project/node_modules")?
+        mark_complete(slot, false)?
+        return
+    }
+    // A changed installation may need filtering or partial loading. Release
+    // the scheduling lock before inspecting and assembling other layouts.
+    release_turn(turn)
+    hydrate_checked(src, slot, tests, "$slot/project")?
+}
+
+// Interpret each component in the tree the agent will see. Missing package
+// roots come from the installation. All other paths belong to this checkout.
+// Expand a link before consuming any later "..", just as the kernel does.
+priv fn package_lookup(paths: Vec<str>) -> Set<str> {
+    let roots = Set.new<str>()
+    for rel in paths { let _ = roots.insert(rel.clone()) }
+    roots
+}
+
+priv fn link_base(src: str, project: str, roots: Set<str>, rel: str) -> str {
+    if roots.len() == 0 { return project.clone() }
+    let part = rel.clone()
+    loop {
+        if roots.contains(part) { return src.clone() }
+        if !part.contains("/") { break }
+        part = std.path.parent(part) ?? ""
+    }
+    project.clone()
+}
+
+@derive(Copy)
+priv struct LinkWalk {
+    hops: u64 = 0,
+    used_project: bool = false,
+}
+
+priv fn follow_package(src: str, project: str, roots: Set<str>, parent: str, target: str, mut walk: LinkWalk) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if walk.hops >= 32 || target.starts_with("/") || target.is_empty() { fail invalid("unsafe package link to $target") }
+    walk.hops += 1
+    let dir = parent.clone()
+    for bit in target.split("/") {
+        if bit.is_empty() || bit == "." { continue }
+        if bit == ".." {
+            if dir.is_empty() { fail invalid("package link escapes the workspace") }
+            dir = if dir.contains("/") { std.path.parent(dir) ?? "" } else { "" }
+            continue
+        }
+        let rel = if dir.is_empty() { bit.clone() } else { "$dir/$bit" }
+        let tree = link_base(src, project, roots, rel)
+        if tree != src { walk.used_project = true }
+        let path = "$tree/$rel"
+        let info = std.sys.Fs.stat(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => { dir = rel.clone(); continue },
+            e => fail e,
+        }
+        if info.kind == .Symlink {
+            dir = follow_package(src, project, roots, dir, std.sys.Fs.read_link(path)?, mut walk)?
+        } else { dir = rel.clone() }
+    }
+    dir
+}
+
+priv fn relocated_link(src: str, project: str, roots: Set<str>, rel: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = std.sys.Fs.read_link("$src/$rel")?
+    if !contained_link(rel, target) { fail invalid("unsafe dependency link at $rel") }
+    // Both resolutions see the same files while every lookup stays
+    // inside a package root being cloned. If any hop consulted private
+    // source, also validate the original tree independently.
+    let parent = std.path.parent(rel) ?? ""
+    let walk = LinkWalk {}
+    let _ = follow_package(src, project, roots, parent, target, mut walk)?
+    if walk.used_project {
+        let original = LinkWalk {}
+        let _ = follow_package(src, src, Set.new<str>(), parent, target, mut original)?
+    }
+}
+
+priv struct PackagePlan {
+    full: bool,
+    roots: Vec<str>,
+    lookup: Set<str> = Set.new<str>(),
+    nested_slots: u64 = 0,
+    pieces: Vec<str> = [],
+    empty: Vec<str> = [],
+}
+
+// Preserve every package already present. Scoped directories can contain a
+// mixture of private packages and packages which have not yet been opened.
+priv fn missing_packages(src: str, project: str, dir: str, mut roots: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !present(project, dir)? { roots.push(dir.clone()); return }
+    for entry in std.sys.Fs.list("$src/$dir")? {
+        let rel = "$dir/${entry.name}"
+        if !present(project, rel)? { roots.push(move rel) }
+        else if entry.kind == .Dir && entry.name.starts_with("@") && std.sys.Fs.stat("$project/$rel")?.kind == .Dir {
+            missing_packages(src, project, rel, mut roots)?
+        }
+    }
+}
+
+priv fn filtered_package(name: str) -> bool {
+    if !name.starts_with(".") { return false }
+    let key = std.text.ascii_lower_str(name)
+    key == ".git" || key == ".npmrc" || key == ".netrc" || key.starts_with(".env")
+}
+
+// A complete subtree needs one APFS clone. Only split at ancestors of
+// filtered files. Finish validation before publishing any dependency root.
+priv fn plan_part(src: str, project: str, parent: str, entries: Vec<std.sys.DirEntry>, start: u64, stride: u64, mut plan: PackagePlan) -> Set<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let split = Set.new<str>()
+    let i = start
+    while i < entries.len() {
+        let entry = entries[i]
+        i += stride
+        if filtered_package(entry.name) {
+            let _ = split.insert(entry.name.clone())
+            continue
+        }
+        match entry.kind {
+            .File => {},
+            .Dir => {
+                let rel = "$parent/${entry.name}"
+                let nested = std.sys.Fs.list("$src/$rel")?
+                let pieces = plan_part(src, project, rel, nested, 0, 1, mut plan)?
+                if !whole_directory(rel, nested, pieces, mut plan) {
+                    let _ = split.insert(entry.name.clone())
+                }
+            },
+            .Symlink => relocated_link(src, project, plan.lookup, "$parent/${entry.name}")?,
+            .Other => fail invalid("$parent/${entry.name}"),
+        }
+    }
+    split
+}
+
+priv fn whole_directory(rel: str, children: Vec<std.sys.DirEntry>, split: Set<str>, mut plan: PackagePlan) -> bool {
+    if split.len() == 0 { return true }
+    if split.len() == children.len() { plan.empty.push(rel.clone()) }
+    for entry in children {
+        if !split.contains(entry.name) { plan.pieces.push("$rel/${entry.name}") }
+    }
+    false
+}
+
+// Distribute a wide root across four readers. Each owns its own list of
+// filtered pieces. Assembly uses a separate, smaller worker limit.
+priv fn plan_directory(pair: InstallPair, rel: str, store: str, mut plan: PackagePlan) -> bool needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
+    let children = std.sys.Fs.list("${pair.repo}/$rel")?
+    let nested = rel.ends_with("/node_modules")
+    let grouped = false
+    let cacheable = children.len() >= 48
+    let eligible = nested && !store.is_empty() && plan.nested_slots < 16
+    if rel == "node_modules" || nested {
+        for child in children {
+            if child.kind == .Dir && package_group(child.name, children.len()) {
+                grouped = true
+                if virtual_store(child.name) { cacheable = true }
+            }
+            if eligible && local_only(child.name) && !(child.kind == .File && child.name == ".DS_Store") { eligible = false }
+        }
+    }
+    if eligible && cacheable {
+        // One slot per large installation in discovery order. Bound the
+        // number of files, then walk additional roots without evicting
+        // earlier ones. A changed order only causes a fresh scan.
+        let slot = plan.nested_slots
+        plan.nested_slots += 1
+        if planned_layout(pair, rel, "$store/.layout-nested-$slot", plan.lookup)? { return true }
+        // A rejected scan may have seen entries absent from our listing.
+        // Start the filtering walk with a fresh list and no cache.
+        return plan_directory(pair, rel, "", mut plan)?
+    }
+    if !grouped {
+        let split = plan_group(pair.repo, pair.project, rel, children, mut plan)?
+        return whole_directory(rel, children, split, mut plan)
+    }
+    // Split stores and scopes at their packages when the root is narrow.
+    // Workers never fork a second pool. Make one publication decision
+    // across the original listing, including every filtered ancestor.
+    let siblings = Vec.new<std.sys.DirEntry>()
+    let split = Set.new<str>()
+    for child in children {
+        if child.kind == .Dir && package_group(child.name, children.len()) {
+            if !plan_directory(pair, "$rel/${child.name}", "", mut plan)? {
+                let _ = split.insert(child.name.clone())
+            }
+        } else { siblings.push(child.clone()) }
+    }
+    let remaining = plan_group(pair.repo, pair.project, rel, siblings, mut plan)?
+    for name in remaining.items_view() { let _ = split.insert(name.clone()) }
+    whole_directory(rel, children, split, mut plan)
+}
+
+priv fn plan_group(src: str, project: str, rel: str, children: Vec<std.sys.DirEntry>, mut plan: PackagePlan) -> Set<str> needs { std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
+    if children.len() < 48 {
+        return plan_part(src, project, rel, children, 0, 1, mut plan)?
+    }
+    let lookup = plan.lookup.clone()
+    let results = std.tasks.run_workers(4) { i =>
+        try {
+            let local = PackagePlan { full: true, roots: [], lookup: lookup.clone() }
+            let split = plan_part(src, project, rel, children, i, 4, mut local)?
+            (split, local)
+        }
+    }
+    if results.len() != 4 { fail invalid(rel) }
+    let split = Set.new<str>()
+    for result in results {
+        match result {
+            .Err(e) => fail e.clone(),
+            .Ok((excluded, part)) => {
+                for item in excluded.items_view() { let _ = split.insert(item.clone()) }
+                for item in part.pieces { plan.pieces.push(item.clone()) }
+                for item in part.empty { plan.empty.push(item.clone()) }
+            },
+        }
+    }
+    split
+}
+
+// Only selecting packages for individual Bun test files needs a resolver.
+// Ordinary worktrees, including filtered and nested installs, stay in Blood.
+priv fn selective_plan(src: str, slot: str, tests: Vec<str>) -> PackagePlan needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.cwd = slot.clone()
+    cmd.args = ["bun", "--no-install", "-e", planner(), src.clone(), slot.clone()]
+    for test_path in tests { cmd.args.push(test_path.clone()) }
+    cmd.timeout_ns = 120000000000
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 0 }) {
+        std.sys.Stdio.eprintln(result.stderr)
+        fail invalid(src)
+    }
+    let items = result.stdout.split("\x00")
+    if items.len() < 2 || items[items.len() - 1] != "end" || !(items[0] == "partial" || items[0] == "full") { fail invalid(src) }
+    let plan = PackagePlan { full: items[0] == "full", roots: [] }
+    for i in 1..items.len() - 1 { plan.roots.push(items[i].clone()) }
+    plan
+}
+
+// Reserve the shared parents before workers create any files or links.
+// The stage stays private until both workers finish without errors. Keep
+// whole-directory clones and small plans on the calling thread.
+priv fn assemble_packages(src: str, files: str, pieces: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, Darwin } fails { std.sys.IoError } {
+    let wide = pieces.len() >= 48
+    let last = ""
+    for rel in pieces {
+        if !rel.split("/").contains("node_modules") || !present(src, rel)? { fail invalid(rel) }
+        let dst = "$files/$rel"
+        let parent = std.path.parent(dst) ?? fail invalid(rel)
+        if parent != last {
+            std.sys.Fs.make_dir_all(parent)?
+            last = parent.clone()
+        }
+        if !wide { clone_entry("$src/$rel", dst)? }
+    }
+    if !wide { return }
+    let results = std.tasks.run_workers(2) { i =>
+        try {
+            let j = i
+            while j < pieces.len() {
+                let rel = pieces[j]
+                if !present(src, rel)? { fail invalid(rel) }
+                clone_entry("$src/$rel", "$files/$rel")?
+                j += 2
+            }
+        }
+    }
+    if results.len() != 2 { fail invalid(files) }
+    for result in results { if result is .Err(e) { fail e.clone() } }
+}
+
+// Builds stage only packages. Check links against the real destination,
+// including when a different workspace is borrowing a previous build tree.
+priv fn hydrate_checked(src: str, slot: str, tests: Vec<str>, destination: str) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let project = "$slot/project"
+    let plan = PackagePlan { full: true, roots: [] }
+    for dir in read_marker("$slot/modules")?.split("\x00") {
+        if dir.is_empty() { continue }
+        if (dir != "node_modules" && !dir.ends_with("/node_modules")) || !present(src, dir)? || std.sys.Fs.stat("$src/$dir")?.kind != .Dir { fail invalid(dir) }
+        if present(project, dir)? && std.sys.Fs.stat("$project/$dir")?.kind != .Dir { fail invalid(dir) }
+        if tests.is_empty() { missing_packages(src, project, dir, mut plan.roots)? }
+    }
+    if !tests.is_empty() { plan = selective_plan(src, slot, tests)? }
+    let roots = Vec.new<str>()
+    for rel in plan.roots {
+        if !rel.split("/").contains("node_modules") || !present(src, rel)? { fail invalid(rel) }
+        if !present(project, rel)? && !filtered_package(std.path.file_name(rel) ?? "") { roots.push(rel.clone()) }
+    }
+    plan.roots = roots.clone()
+    plan.lookup = package_lookup(roots)
+    // A nested install does not invalidate a complete top-level tree.
+    // Recheck the prefetched inventory with this plan's destinations.
+    // Keep partial, filtered and standalone trees on the ordinary walk.
+    let store = if tests.is_empty() && present(slot, "base")? && (std.path.parent(slot) ?? "") == home_for(src) {
+        home_for(src)
+    } else { "" }
+    let pair = InstallPair { repo: src.clone(), project: destination.clone() }
+    for rel in roots {
+        if rel == "node_modules" && !store.is_empty() && roots.len() > 1 && present(store, ".layout-v2")? &&
+            planned_layout(pair, rel, "$store/.layout-v2", plan.lookup)? {
+            plan.pieces.push(rel.clone())
+            continue
+        }
+        let complete = match std.sys.Fs.stat("$src/$rel")?.kind {
+            .Dir => plan_directory(pair, rel, store, mut plan)?,
+            .Symlink => { relocated_link(src, destination, plan.lookup, rel)?; true },
+            .File => true,
+            .Other => fail invalid(rel),
+        }
+        if complete { plan.pieces.push(rel.clone()) }
+    }
+
+    // A filtered package can require thousands of separate clone calls.
+    // Nothing becomes visible until every fragment has been assembled.
+    // Only a complete missing root is published by each rename. After a
+    // crash the next plan can skip whole roots without skipping fragments.
+    let stage = "$slot/.hydrating"
+    if std.sys.Fs.exists(stage)? {
+        if std.sys.Fs.stat(stage)?.kind != .Dir { fail invalid(stage) }
+        if std.sys.Fs.exists("$stage/.owner")? && read_marker("$stage/.owner")? == "bloodwork-hydration-1" {
+            std.sys.Fs.remove_tree(stage)?
+        } else { preserve_setup(stage)? }
+    }
+    std.sys.Fs.create_dir_mode(stage, 448)?
+    defer cleanup(stage)
+    std.sys.Fs.write_atomic("$stage/.owner", std.bytes.of_str("bloodwork-hydration-1").view_of())?
+    let files = "$stage/files"
+    std.sys.Fs.create_dir_mode(files, 448)?
+    for rel in plan.empty { std.sys.Fs.make_dir_all("$files/$rel")? }
+    assemble_packages(src, files, plan.pieces)?
+    for rel in plan.roots {
+        if !rel.split("/").contains("node_modules") || !present(src, rel)? || present(project, rel)? { fail invalid(rel) }
+        if !present(files, rel)? {
+            // A directory consisting entirely of filtered files is empty.
+            if std.sys.Fs.stat("$src/$rel")?.kind != .Dir { fail invalid(rel) }
+            std.sys.Fs.make_dir_all("$files/$rel")?
+        }
+        let dst = "$project/$rel"
+        std.sys.Fs.make_dir_all(std.path.parent(dst) ?? "")?
+        publish_entry("$files/$rel", dst)?
+    }
+    if plan.full { mark_complete(slot, false)? }
+}
+
+priv fn managed(args: Vec<str>) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let src = std.sys.Fs.resolve(args[1])?
+    let store = std.sys.Fs.resolve(args[2])?
+    let name = args[3]
+    open_workspace(src, store, name, false)?
+    execute_in(src, "$store/$name", args, .None, false)?
+}
+
+// Recognise full installs only. A dry run, a different working directory
+// or lockfile-only mode must never mark a workspace as fully provisioned.
+priv fn full_install(exe: str, args: Vec<str>) -> bool {
+    if args.len() < 7 { return false }
+    if exe != "bun" && exe != "npm" && exe != "pnpm" && exe != "yarn" { return false }
+    if args[6] != "install" && !(exe == "npm" && args[6] == "ci") { return false }
+    for i in 7..args.len() {
+        match args[i] {
+            "--offline" | "--ignore-scripts" | "--frozen-lockfile" | "--immutable" | "--no-audit" | "--no-fund" => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn execute_in(src: str, slot: str, args: Vec<str>, turn: Option<view std.os.Fd>, scanned: bool) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open("$slot/.run.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let tests = Vec.new<str>()
+    let executable = if args.len() > 5 { let parts = args[5].split("/"); parts[parts.len() - 1].clone() } else { "" }
+    let bun_test = args.len() >= 7 && executable == "bun" && args[6] == "test"
+    if bun_test {
+        for i in 7..args.len() { tests.push(args[i].clone()) }
+    }
+    // After editing a lockfile the agent may install a new graph. Only a
+    // successful real install may end demand loading for that workspace.
+    let install = full_install(executable, args)
+    if install { let _ = private_roots(slot)? }
+    else { hydrate(src, slot, tests, turn, scanned)? }
+    let root = "$slot/project"
+    if args[0] == "ready" {
+        std.sys.Stdio.write_out("$root\n")?
+        return 0
+    }
+    let tool = executable == "bun" || executable == "npm" || executable == "pnpm" || executable == "yarn"
+    let build = tool && args.len() >= 8 && args[6] == "run" && args[7] == "build"
+    let existing = Vec.new<str>()
+    let device = std.sys.Fs.stat(root)?.dev
+    let linked = build && present(root, ".git")?
+    if build { locate_caches(root, device, mut existing)? }
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.cwd = root.clone()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    cmd.timeout_ns = 3600000000000
+    for i in 5..args.len() {
+        cmd.args.push(args[i].clone())
+        if i == 6 && bun_test && !args.contains("--no-install") { cmd.args.push("--no-install") }
+    }
+    let result = std.sys.Process.run_status(cmd)?
+    if install && result.status is .Code { code: 0 } {
+        mark_complete(slot, true)?
+    }
+    if build {
+        retire_new(root, device, existing, linked) catch {
+            std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("bloodwork: retained caches after cleanup warning at $path"),
+        }
+    }
+    match result.status {
+        .Code { code } => code,
+        .Signal { .. } | .Unknown => 1,
+    }
+}
+
+priv fn retire_new(root: str, device: u64, prior: Vec<str>, linked: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let paths = Vec.new<str>()
+    locate_caches(root, device, mut paths)?
+    let fresh = Vec.new<str>()
+    for path in paths {
+        if !prior.contains(path) { fresh.push(path.clone()) }
+    }
+    verify_cache_paths(root, fresh, linked)?
+    let total: u64 = 0
+    for path in fresh { total += check_cache(path, device)? }
+    for path in fresh { std.sys.Fs.remove_tree(path)? }
+    if total > 0 { std.sys.Stdio.eprintln("bloodwork: released new rebuild caches ($total logical bytes)") }
+}

@@ -1,0 +1,666 @@
+namespace bloodwork
+
+@repr(C)
+@derive(Copy)
+priv struct Attributes {
+    count: u16 = 5,
+    reserved: u16 = 0,
+    common: u32 = 0,
+    volume: u32 = 0,
+    dir: u32 = 0,
+    file: u32 = 0,
+    extended: u32 = 8,
+}
+
+priv shareable extern service Darwin {
+    fn inherit_lock(fd: i32) -> i32 fails { std.os.Errno } = "dup"
+    fn move_exclusive(src: std.ffi.CStr, dst: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renamex_np"
+    fn empty_dir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rmdir"
+    fn discard_at(fd: i32, path: std.ffi.CStr, state: Option<std.ffi.MutPtr<u8>>, flags: u32) -> i32 fails { std.os.Errno } = "removefileat"
+    fn attrs(path: std.ffi.CStr, attrs: Attributes, mut result: [u8], flags: u64) -> i32 fails { std.os.Errno } = "getattrlist"
+    fn clone(src: std.ffi.CStr, dst: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "clonefile"
+}
+
+
+priv fn clone_entry(src: str, dst: str) needs { Darwin } fails { std.sys.IoError } {
+    provide { std.mem.Arena } {
+        try {
+            let from_path = std.ffi.CStr.from_str(src)?
+            let to_path = std.ffi.CStr.from_str(dst)?
+            // CLONE_NOFOLLOW leaves a symlink as a symlink. Never fall back to copying bytes.
+            let _ = Darwin.clone(from_path, to_path, 1)?
+        } catch {
+            std.Malformed { .. } => fail invalid(src),
+            std.os.Errno { code } => fail std.sys.IoError { path: src.clone(), kind: .Other { code } },
+        }
+    }
+}
+
+pub fn local_only(input: str) -> bool {
+    if !input.starts_with(".") { return false }
+    let name = std.text.ascii_lower_str(input)
+    match name {
+        ".git" | ".npmrc" | ".netrc" | ".turbo" | ".next" | ".vercel" | ".ds_store" => true,
+        _ => name.starts_with(".env"),
+    }
+}
+
+priv fn contained_link(rel: str, target: str) -> bool {
+    if target.is_empty() || target.starts_with("/") { return false }
+    let depth = rel.split("/").len() - 1
+    for part in target.split("/") {
+        if part == ".." {
+            if depth == 0 { return false }
+            depth -= 1
+        } else if !part.is_empty() && part != "." { depth += 1 }
+    }
+    true
+}
+
+priv fn validate_link(root: str, input: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = std.sys.Fs.read_link(input)?
+    let resolved = std.sys.Fs.resolve(input)?
+    if !contained_link(input[root.len() + 1..input.len()], target) || !(resolved == root || resolved.starts_with("$root/")) {
+        fail invalid(input)
+    }
+}
+
+// Validate the full subtree before asking APFS to clone it in one call.
+// Fall back to selective traversal if any names need filtering.
+priv fn bulk_safe(root: str, dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        if local_only(entry.name) { return false }
+        match entry.kind {
+            .Dir => { if !bulk_safe(root, std.path.join(dir, entry.name))? { return false } },
+            .File => {},
+            .Symlink => validate_link(root, std.path.join(dir, entry.name))?,
+            .Other => fail invalid(dir),
+        }
+    }
+    true
+}
+
+priv fn populate(root: str, src: str, dst: str, source_only: bool) needs { std.sys.Fs, Darwin } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(src)? {
+        if local_only(entry.name) || (source_only && entry.name == "node_modules") { continue }
+        let input = std.path.join(src, entry.name)
+        let output = std.path.join(dst, entry.name)
+        match entry.kind {
+            .Dir => {
+                if entry.name == "node_modules" && bulk_safe(root, input)? {
+                    clone_entry(input, output)?
+                    continue
+                }
+                std.sys.Fs.create_dir_mode(output, 448)?
+                populate(root, input, output, source_only)?
+            },
+            .File => clone_entry(input, output)?,
+            .Symlink => {
+                validate_link(root, input)?
+                clone_entry(input, output)?
+            },
+            .Other => fail invalid(input),
+        }
+    }
+}
+
+priv fn cleanup(dst: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.remove_tree(dst) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodwork: could not clean up partial fork at $dst"),
+    }
+}
+
+priv fn fork_tree(source: str, destination: str) needs { std.sys.Fs, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(source)?
+    if root == "/" || std.sys.Fs.stat(root)?.kind != .Dir { fail invalid(source) }
+    // Create exclusively, then check the canonical destination before walking the source.
+    std.sys.Fs.create_dir_mode(destination, 448)?
+    errdefer cleanup(destination)
+    let dst = std.sys.Fs.resolve(destination)?
+    if dst == root || dst.starts_with("$root/") { fail invalid(destination) }
+    populate(root, root, dst, false)?
+}
+
+priv fn run(program: str, move args: Vec<str>) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.timeout_ns = 1800000000000
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 0 }) {
+        std.sys.Stdio.eprintln(result.stderr)
+        fail invalid(program)
+    }
+}
+
+
+priv fn mounted(slot: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.sys.Fs.stat(slot)?
+    let mount = std.sys.Fs.stat("$slot/fs")?
+    if dir.kind != .Dir || mount.kind != .Dir { fail invalid(slot) }
+    dir.dev != mount.dev
+}
+
+priv fn image_name(slot: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("$slot/volume.sparsebundle")? {
+        if std.sys.Fs.stat("$slot/volume.sparsebundle")?.kind != .Dir { fail invalid(slot) }
+        return "volume.sparsebundle"
+    }
+    if std.sys.Fs.stat("$slot/volume.sparseimage")?.kind != .File { fail invalid(slot) }
+    "volume.sparseimage"
+}
+
+priv fn attach(slot: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if mounted(slot)? || !std.sys.Fs.list("$slot/fs")?.is_empty() { fail invalid(slot) }
+    let image = image_name(slot)?
+    run("/usr/bin/hdiutil", ["attach", "-nobrowse", "-noautoopen", "-mountpoint", "$slot/fs", "$slot/$image"])?
+    if !mounted(slot)? { fail invalid(slot) }
+}
+
+priv fn pause(slot: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if !mounted(slot)? { fail invalid(slot) }
+    run("/usr/bin/hdiutil", ["detach", "$slot/fs"])?
+}
+
+priv fn create_slot(slot: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(slot, 448)?
+    std.sys.Fs.create_dir_mode("$slot/fs", 448)?
+}
+
+priv fn prepare(src: str, store: str, classic: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let source = std.sys.Fs.resolve(src)?
+    if source == "/" || store.starts_with("$source/") || std.sys.Fs.stat(source)?.kind != .Dir { fail invalid(src) }
+    std.sys.Fs.create_dir_mode(store, 448)?
+    let base = "$store/base"
+    create_slot(base)?
+    let kind = if classic { "SPARSE" } else { "SPARSEBUNDLE" }
+    let filename = if classic { "volume.sparseimage" } else { "volume.sparsebundle" }
+    run("/usr/bin/hdiutil", ["create", "-size", "64g", "-type", kind, "-fs", "APFS", "-volname", "Bloodwork", "-nospotlight", "$base/$filename"])?
+    attach(base)?
+    try {
+        std.sys.write_text("$base/fs/.metadata_never_index", "")?
+        std.sys.Fs.create_dir_mode("$base/fs/project", 448)?
+        run("/usr/bin/rsync", ["-rltp", "--safe-links", "--exclude=.git", "--exclude=.env*", "--exclude=.npmrc", "--exclude=.netrc", "--exclude=.turbo", "--exclude=.next", "--exclude=.vercel", "--exclude=.DS_Store", "$source/", "$base/fs/project/"])?
+    } catch {
+        e => {
+            pause(base)?
+            fail e
+        },
+    }
+    pause(base)?
+    std.sys.write_text("$store/format", "bloodwork-1")?
+}
+
+priv fn start(parent: str, slot: str, stacked: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    // Clone one closed image so launch cost does not scale with the dependency file count.
+    if mounted(parent)? { fail invalid(parent) }
+    create_slot(slot)?
+    let image = image_name(parent)?
+    clone_entry("$parent/$image", "$slot/$image")?
+    if stacked {
+        // Preserve the exact fork point even if the parent resumes and changes.
+        create_slot("$slot/origin")?
+        clone_entry("$parent/$image", "$slot/origin/$image")?
+    }
+    std.sys.write_text("$slot/session", "bloodwork-session-1")?
+    attach(slot)?
+}
+
+// Darwin ATTR_CMNEXT_PRIVATESIZE counts blocks owned exclusively by this
+// image. Shared extents (including those inherited by a stack) are separate.
+priv fn private_bytes(path: str) -> u64 needs { Darwin } fails { std.sys.IoError } {
+    provide { std.mem.Arena } {
+        try {
+            let filename = std.ffi.CStr.from_str(path)?
+            let buf = std.bytes.Bytes.new()
+            buf.push_u64_le(0)
+            buf.push_u64_le(0)
+            let _ = Darwin.attrs(filename, Attributes {}, mut buf.slice_mut(0, 16), 32)?
+            if std.bytes.load_u32_le(buf.view_of(), 0) != 12 { fail invalid(path) }
+            std.bytes.load_u64_le(buf.view_of(), 4)
+        } catch {
+            std.Malformed { .. } => fail invalid(path),
+            std.os.Errno { code } => fail std.sys.IoError { path: path.clone(), kind: .Other { code } },
+            e => fail e,
+        }
+    }
+}
+
+priv fn footprint(path: str) -> u64 needs { std.sys.Fs, Darwin } fails { std.sys.IoError } {
+    if std.sys.Fs.stat(path)?.kind == .File { return private_bytes(path)? }
+    let total: u64 = 0
+    for item in std.sys.Fs.list(path)? {
+        let child = std.path.join(path, item.name)
+        match item.kind {
+            .File => { total += private_bytes(child)? },
+            .Dir => { total += footprint(child)? },
+            _ => fail invalid(child),
+        }
+    }
+    total
+}
+
+priv fn list_sessions(store: str) needs { std.sys.Fs, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("session\tstate\tprivate_bytes\n")?
+    for entry in std.sys.Fs.list(store)? {
+        if entry.kind != .Dir || !valid_name(entry.name) { continue }
+        let slot = "$store/${entry.name}"
+        let busy = std.sys.Fs.open("$store/.${entry.name}.lock", .ReadWriteCreateNoFollow)?
+        defer std.sys.Fs.close_quiet(move busy)
+        std.sys.Fs.lock(busy, .ExclusiveNonBlocking) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Stdio.write_out("${entry.name}\tbusy\t-\n")?
+                continue
+            },
+            e => fail e,
+        }
+        let status = if mounted(slot)? { "active" } else { "paused" }
+        let used = footprint(std.path.join(slot, image_name(slot)?))?
+        if std.sys.Fs.exists("$slot/origin")? {
+            used += footprint(std.path.join("$slot/origin", image_name("$slot/origin")?))?
+        }
+        std.sys.Stdio.write_out("${entry.name}\t$status\t$used\n")?
+    }
+}
+
+// Only called for a scratch image exclusively created by this invocation.
+// Never walk the mount path unless detach succeeded and the directory is empty.
+priv fn discard_scratch(slot: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    pause(slot)?
+    if mounted(slot)? || !std.sys.Fs.list("$slot/fs")?.is_empty() { fail invalid(slot) }
+    std.sys.Fs.remove_tree(slot)?
+}
+
+priv fn verify(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let store = std.sys.Fs.resolve(args[1])?
+    let name = args[2]
+    if !valid_name(name) || std.sys.Fs.read("$store/format")? != std.bytes.of_str("bloodwork-1") { fail invalid(store) }
+    let id = std.sys.Process.pid()
+    let scratch = "$store/.check-$name-$id"
+    let lock = std.sys.Fs.open("$store/.$name.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    start("$store/$name", scratch, false)?
+    // A long build must not prevent editing the original session.
+    std.sys.Fs.lock(lock, .Unlock)?
+    let cmd = std.sys.command(args[4])
+    cmd.cwd = "$scratch/fs/project"
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    cmd.timeout_ns = 3600000000000
+    for i in 5..args.len() { cmd.args.push(args[i].clone()) }
+    let result = std.sys.Process.run_status(cmd) catch {
+        e => { discard_scratch(scratch)?; fail e },
+    }
+    discard_scratch(scratch)?
+    match result.status {
+        .Code { code } => code,
+        .Signal { .. } | .Unknown => 1,
+    }
+}
+
+priv fn export_session(store: str, slot: str, destination: str, selected: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let out = std.sys.Fs.resolve(destination)?
+    if !mounted(slot)? || out.starts_with("$store/") { fail invalid(slot) }
+    let parent = if std.sys.Fs.exists("$slot/origin")? { "$slot/origin" } else { "$store/base" }
+    let id = std.sys.Process.pid()
+    let scratch = "$store/.reference-$id"
+    start(parent, scratch, false)?
+    save_selected("$scratch/fs/project", "$slot/fs/project", out, selected) catch {
+        e => { discard_scratch(scratch)?; fail e },
+    }
+    discard_scratch(scratch)?
+}
+
+priv fn closed_image(slot: str, primary: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if mounted(slot)? || !std.sys.Fs.list("$slot/fs")?.is_empty() { fail invalid(slot) }
+    let image = image_name(slot)?
+    for entry in std.sys.Fs.list(slot)? {
+        if entry.name == "fs" || entry.name == image { continue }
+        if primary && entry.name == "session" && entry.kind == .File { continue }
+        if primary && entry.name == "origin" && entry.kind == .Dir {
+            closed_image("$slot/origin", false)?
+            continue
+        }
+        fail invalid("$slot/${entry.name}")
+    }
+}
+
+// The slot lock is held by dispatch. Stacked children own their fork points.
+priv fn discard(slot: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    closed_image(slot, true)?
+    if std.sys.Fs.read("$slot/session")? != std.bytes.of_str("bloodwork-session-1") { fail invalid(slot) }
+    std.sys.Fs.remove_tree(slot)?
+}
+
+priv fn batch_size(count: str) -> u64 fails { std.sys.IoError } {
+    let n = std.num.parse_u64(count) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail invalid(count),
+    }
+    if n == 0 || n > 128 { fail invalid(count) }
+    n
+}
+
+// Move one pristine folder out of the claim queue. If a producer was
+// interrupted its frozen seed is already here. Never seed from an active agent.
+priv fn take_seed(store: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open("$store/.pool.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    if std.sys.Fs.exists("$store/.seed")? {
+        if std.sys.Fs.stat("$store/.seed")?.kind != .Dir { fail invalid(store) }
+        return
+    }
+    for entry in std.sys.Fs.list(store)? {
+        if entry.kind == .Dir && entry.name.starts_with(".ready-") {
+            return std.sys.Fs.rename("$store/${entry.name}", "$store/.seed")?
+        }
+    }
+    fail invalid(store)
+}
+
+priv fn fill(store: str, extra: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open("$store/.producer.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    take_seed(store)?
+    let id = std.sys.Process.pid()
+    // Publish each completed clone atomically, releasing the seed last.
+    // A partial clone is never uniquely named as an available workspace.
+    for i in 0..extra {
+        let staging = "$store/.pending-$id-$i"
+        let ready = "$store/.ready-$id-$i"
+        if std.sys.Fs.exists(ready)? { fail invalid(ready) }
+        clone_entry("$store/.seed", staging)?
+        std.sys.Fs.rename(staging, ready)?
+        std.sys.Stdio.write_out("ready ${i + 1}\n")?
+    }
+    let last = "$store/.ready-$id-$extra"
+    if std.sys.Fs.exists(last)? { fail invalid(last) }
+    std.sys.Fs.rename("$store/.seed", last)?
+    std.sys.Stdio.write_out("ready ${extra + 1}\n")?
+}
+
+// All native directories share blocks directly with the installed checkout.
+// The source-only snapshot pins the starting point as the developer edits.
+priv fn reserve(src: str, store: str, count: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let n = batch_size(count)?
+    let root = std.sys.Fs.resolve(src)?
+    if store.starts_with("$root/") { fail invalid(store) }
+    std.sys.Fs.create_dir_mode(store, 448)?
+    let seed = "$store/.seed"
+    fork_tree(root, seed)?
+    history(root, seed)?
+    std.sys.write_text("$store/source", root)?
+    std.sys.Fs.create_dir_mode("$store/base", 448)?
+    populate(seed, seed, "$store/base", true)?
+    std.sys.write_text("$store/format", "bloodwork-native-1")?
+    fill(store, n - 1)?
+}
+
+priv fn native_dispatch(store: str, args: Vec<str>, selected: Vec<str>, live: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    if args.len() == 2 {
+        let ready: u64 = 0
+        for entry in std.sys.Fs.list(store)? {
+            if entry.kind != .Dir { continue }
+            if entry.name.starts_with(".ready-") { ready += 1; continue }
+            if valid_name(entry.name) { std.sys.Stdio.write_out("${entry.name}\t$store/${entry.name}/project\n")? }
+        }
+        if live { return }
+        std.sys.Stdio.write_out("$ready available\n")?
+        if std.sys.Fs.exists("$store/.seed")? {
+            std.sys.Stdio.write_out("seed retained for refill\n")?
+        }
+        return
+    }
+    let name = args[2]
+    if !valid_name(name) { fail invalid(name) }
+    let slot = "$store/$name"
+    let quiet = args[0] == "claim"
+    if !live && (args[0] == "start" || args[0] == "open" || quiet) && args.len() == 3 {
+        // Both the new slot and the chosen ready directory are protected by this lock.
+        let lock = std.sys.Fs.open("$store/.pool.lock", .ReadWriteCreateNoFollow)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .Exclusive)?
+        if (args[0] == "open" || quiet) && std.sys.Fs.exists(slot)? {
+            if std.sys.Fs.stat(slot)?.kind != .Dir || std.sys.Fs.stat("$slot/project")?.kind != .Dir { fail invalid(slot) }
+            if !quiet { std.sys.Stdio.write_out("$slot/project\n")? }
+            return
+        }
+        for entry in std.sys.Fs.list(store)? {
+            if entry.kind != .Dir || !entry.name.starts_with(".ready-") { continue }
+            std.sys.Fs.create_dir_mode(slot, 448)?
+            std.sys.Fs.rename("$store/${entry.name}", "$slot/project")?
+            if !quiet { std.sys.Stdio.write_out("$slot/project\n")? }
+            return
+        }
+        std.sys.Stdio.eprintln("bloodwork: no reserved directories left")
+        fail invalid(store)
+    }
+    if std.sys.Fs.stat(slot)?.kind != .Dir || std.sys.Fs.stat("$slot/project")?.kind != .Dir { fail invalid(slot) }
+    if args.len() == 3 && args[0] == "usage" { return usage("$slot/project")? }
+    // Explicit-store commands share the same slot lock as execute_in.
+    let running = std.sys.Fs.open("$slot/.run.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move running)
+    std.sys.Fs.lock(running, .ExclusiveNonBlocking)?
+    if args[0] == "cool" {
+        if args.len() == 4 && args[3] != "--discard-caches" { fail invalid(args[3]) }
+        return cool("$slot/project", args.len() == 4)?
+    }
+    if args[0] == "export" && args.len() >= 4 {
+        let out = std.sys.Fs.resolve(args[3])?
+        if out.starts_with("$store/") { fail invalid(out) }
+        let parent = if std.sys.Fs.exists("$slot/origin")? { "$slot/origin" } else { "$store/base" }
+        return save_selected(parent, "$slot/project", out, selected)?
+    }
+    if args[0] == "stack" && args.len() == 4 && valid_name(args[3]) {
+        let child = "$store/${args[3]}"
+        materialize("$slot/project", store, args[3], true)?
+        std.sys.Stdio.write_out("$child/project\n")?
+        return
+    }
+    fail invalid(args[0])
+}
+
+priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    if args.len() == 4 && args[0] == "open" {
+        return open_workspace(args[1], args[2], args[3], true)?
+    }
+    if args.len() == 4 && args[0] == "reserve" {
+        return reserve(args[1], std.sys.Fs.resolve(args[2])?, args[3])?
+    }
+    if args.len() == 3 && args[0] == "fork" {
+        return fork_tree(args[1], args[2])?
+    }
+    if args.len() == 3 && (args[0] == "prepare" || args[0] == "prepare-image") {
+        return prepare(args[1], std.sys.Fs.resolve(args[2])?, args[0] == "prepare-image")?
+    }
+    let selected = Vec.new<str>()
+    if args.len() > 4 {
+        for i in 4..args.len() { selected.push(args[i].clone()) }
+    }
+    if args.len() >= 4 && args[0] == "save" {
+        return save_selected(args[1], args[2], args[3], selected)?
+    }
+    if args[0] == "plan" || args[0] == "apply" {
+        if args.len() == 4 && args[3] != "--merge" { fail invalid(args[3]) }
+        return replay(args[1], args[2], .{ apply: args[0] == "apply", merge: args.len() == 4 })?
+    }
+    let store = std.sys.Fs.resolve(args[1])?
+    let format = std.sys.Fs.read("$store/format")?
+    if format == std.bytes.of_str("bloodwork-live-1") {
+        return native_dispatch(store, args, selected, true)?
+    }
+    if format == std.bytes.of_str("bloodwork-native-1") {
+        if args.len() == 3 && args[0] == "refill" { return fill(store, batch_size(args[2])?)? }
+        return native_dispatch(store, args, selected, false)?
+    }
+    if format != std.bytes.of_str("bloodwork-1") { fail invalid(store) }
+    if args.len() == 2 { return list_sessions(store)? }
+    let name = args[2]
+    if !valid_name(name) { fail invalid(name) }
+    let slot = "$store/$name"
+    let lock = std.sys.Fs.open("$store/.$name.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    if args.len() >= 4 && args[0] == "export" {
+        return export_session(store, slot, args[3], selected)?
+    }
+    if args.len() == 4 && args[0] == "drop" && args[3] == "--discard" {
+        return discard(slot)?
+    }
+    if args.len() == 4 {
+        if args[0] != "stack" || !valid_name(args[3]) { fail invalid(name) }
+        let child = "$store/${args[3]}"
+        let second = std.sys.Fs.open("$store/.${args[3]}.lock", .ReadWriteCreateNoFollow)?
+        defer std.sys.Fs.close_quiet(move second)
+        std.sys.Fs.lock(second, .ExclusiveNonBlocking)?
+        start(slot, child, true)?
+        std.sys.Stdio.write_out("$child/fs/project\n")?
+        return
+    }
+    match args[0] {
+        "start" => start("$store/base", slot, false)?,
+        "pause" => { pause(slot)?; return },
+        "resume" => attach(slot)?,
+        _ => fail invalid(args[0]),
+    }
+    std.sys.Stdio.write_out("$slot/fs/project\n")?
+}
+
+priv fn line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$text\n") catch {
+        std.sys.IoError { .. } => return,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "--bw-live-batch" {
+        return live_sequence(args) catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("bloodwork: stopped batch at $path"); 1u8 },
+        }
+    }
+    if args.len() == 1 && args[0] == "--version" {
+        line("bloodwork 0.8.1-rc.41")
+        return 0
+    }
+    if args.len() == 0 || args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        line("Bloodwork 0.8.1-rc.41 | macOS APFS | use trusted, idle directories")
+        line("  From a trusted Git checkout on APFS, create a worktree and print its directory.")
+        line("  bw ready NAME    Tracked files and private writable copies of installed packages.")
+        line("  bw new NAME      Tracked files only. Use ready later for installed packages.")
+        line("  Git workspace names allow ASCII letters, numbers, / . - and _ up to 80 characters.")
+        line("  For example, bw ready feature/ABC-123 creates that branch and prints the path.")
+        line("  Both accept --from REV to start a branch or --branch EXISTING to use a local branch.")
+        line("  Example    cd \"$(bw ready task)\"    Then use your usual editor, Git and build tools.")
+        line("  Use your usual package manager. Selective Bun test loading requires Bun.")
+        line("  bw path NAME    Print an existing workspace path without creating one.")
+        line("  bw status [--json]    List managed workspaces, branch, state, packages and path.")
+        line("  Inside a non-frozen worktree use status, list, path, review, usage or ready for that worktree.")
+        line("  bw remove NAME    Preview removal of a clean worktree while keeping its branch.")
+        line("  Stop processes and return to the original repo before adding --confirm.")
+        line("  Ignored files block removal. --discard-packages permits deleting recorded ignored node_modules.")
+        line("  bw recover NAME --idle    Stop workspace processes first. Recover a checkout, interrupted removal or view.")
+        line("  Recovery leaves Git hooks alone. Inspect hook failures before resuming work.")
+        line("  bw list | review NAME | usage NAME | merge NAME | stack NAME CHILD")
+        line("  Merge is fast-forward only. Branches and Git configuration are shared.")
+        line("")
+        line("Optional dependency views for trusted foreground commands")
+        line("  bw view NAME -- CMD    Use installed packages read-only for one command.")
+        line("  Inspect preserved .interrupted-* directories before manual cleanup.")
+        line("  A frozen installation is pinned to its commit. Reinstall privately after dependency changes.")
+        line("  Builds can link flat, locked installs read-only. Use --tree for tools needing local paths.")
+        line("  bw view NAME --tree -- CMD    Require a cloned install for tools that need real paths.")
+        line("  bw view NAME --warm -- CMD    Keep rebuild caches and enable a private Node compile cache.")
+        line("  bw batch NAME [--tree] [--warm] -- CMD ::: CMD    Share one view across foreground commands.")
+        line("  Separate argument lists with a literal :::. Stop on failure. Keep the source install idle throughout.")
+        line("  bw cool NAME    Preview this agent's Node, Turbo and Turbopack caches. Add --discard-caches to clear.")
+        line("  After an interruption, recover before editing. A live link may still point at the source.")
+        line("  Use run or ready for dependency changes. Use view on fresh, idle workspaces.")
+        line("  Views require sandbox-exec, a stable install and trusted foreground commands.")
+        line("  Virtual stores (.bun, .pnpm) also borrow a full tree. Reuse scans package metadata.")
+        line("  Run, view and batch are noninteractive with a one-hour timeout per command.")
+        line("  new opens tracked files. ready also loads installed dependencies.")
+        line("  bw run NAME -- CMD    Use private packages with optional selective loading for Bun tests.")
+        line("  bw freeze     Optional full APFS snapshot of this commit and its install.")
+        line("  Costs one disk image. Future new/run at this commit use the frozen install.")
+        line("  bw sleep NAME | wake NAME    Frozen workspaces only. Do not force detach.")
+        line("  run automatically sleeps a frozen workspace it opened on your behalf.")
+        line("  New worktrees start from a commit and leave local edits behind. Stack needs commits.")
+        line("  Git hooks and config are shared. Use trusted repos. This is not a sandbox.")
+        line("  Legacy snapshots (separate history) use explicit SOURCE and STORE.")
+        line("  open SOURCE STORE NAME              Open source and private Git immediately")
+        line("  run SOURCE STORE NAME -- CMD ...    Open, supply dependencies and execute")
+        line("  ready SOURCE STORE NAME             Make all installed packages available")
+        line("  Use Bun for dependency discovery. Explicit bun test files load their")
+        line("  static imports on demand. Use ready for dynamic imports or direct tools.")
+        line("  New .next/cache/turbopack and .turbo/cache created by run build are")
+        line("  reclaimed on command exit. Existing caches and app outputs stay.")
+        line("  After lock changes use run ... -- bun install, npm ci, npm install,")
+        line("  pnpm install or yarn install. Keep one package manager per project.")
+        line("  Keep SOURCE available and its installation stable until ready.")
+        line("  open and reserve snapshot local Git history, refs and index when present.")
+        line("  No local config, hooks, remote setup or shared refs. Use trusted inputs.")
+        line("  Linked worktrees, submodules and sparse checkouts are unsupported.")
+        line("  open uses an existing reservation from SOURCE if provided. Each reserved")
+        line("  folder reflects the source at reserve time. list, stack and export work on both.")
+        line("  reserve SOURCE NEW_STORE COUNT      Pre-clone ordinary folders on this volume")
+        line("  usage STORE NAME                    Count logical and private file bytes")
+        line("  Excludes directories, links and the origin snapshot. APFS only.")
+        line("  cool STORE NAME                     Preview native rebuild caches in bytes")
+        line("  Append --discard-caches to delete only .next/cache/turbopack and")
+        line("  .turbo/cache inside an idle native project. The next build may be slower.")
+        line("  refill STORE EXTRA_COUNT            Grow from an unused native directory")
+        line("  Native stores support start, list, stack (idle parent) and export.")
+        line("  Image stores additionally support pause, resume, check and drop.")
+        line("  prepare SOURCE NEW_STORE            Seed once with installed dependencies")
+        line("  prepare-image SOURCE NEW_STORE      Use a single sparse image")
+        line("  start STORE NAME                    Print a new isolated project path")
+        line("  pause STORE NAME                    Unmount while retaining all edits")
+        line("  resume STORE NAME                   Remount and print the path")
+        line("  stack STORE NAME NEW_NAME           Fork an idle folder or paused image")
+        line("  check STORE PAUSED_NAME -- CMD ...  Run in a disposable copy (1h timeout)")
+        line("  export STORE ACTIVE_NAME NEW_BUNDLE Save changes since start or stack")
+        line("  list STORE                          Show sessions and available capacity")
+        line("  drop STORE PAUSED_NAME --discard    Permanently delete this session and edits")
+        line("  fork SOURCE NEW_DIRECTORY           Direct clone on the same APFS volume")
+        line("  save BASE EDITED NEW_BUNDLE         Compare against the original snapshot")
+        line("  Append relative file paths to save or export to select only those files.")
+        line("  plan BUNDLE TARGET                  Check for conflicts without writing")
+        line("  apply BUNDLE TARGET                 Preflight, then apply to an idle target")
+        line("  Append --merge to plan or apply for disjoint edits in UTF-8 text files.")
+        line("Explicit-store session names use a-z, 0-9, - and _. Images and fork omit Git. .env*,")
+        line(".npmrc, .netrc, .next, .turbo and .vercel are skipped. Other ignored files")
+        line("can be included. Bundles also omit node_modules, dist, coverage, .blood")
+        line("and *.tsbuildinfo. Only regular file changes are supported. Review plans")
+        line("before applying. Check inherits your environment and is not a sandbox.")
+        return 0
+    }
+    if shortcut(args) {
+        if !env_safe() { std.sys.Stdio.eprintln("bw: clear Git path overrides first"); return 1 }
+        provide { Darwin, std.tasks.PoolTasks, std.os.Libc } { return project_command(args) }
+    }
+    let managing = (args.len() >= 6 && args[0] == "run" && args[4] == "--") || (args.len() == 4 && args[0] == "ready")
+    let checking = args.len() >= 5 && args[0] == "check" && args[3] == "--"
+    let selecting = args.len() >= 4 && (args[0] == "export" || args[0] == "save")
+    if !managing && !checking && !selecting && args.len() != 3 && args.len() != 4 && !(args.len() == 2 && args[0] == "list") {
+        std.sys.Stdio.eprintln("Run bloodwork --help for usage.")
+        return 2
+    }
+    try {
+        provide { Darwin, std.tasks.PoolTasks, std.os.Libc } {
+            if managing { managed(args)? } else if checking { verify(args)? } else { dispatch(args)?; 0u8 }
+        }
+    } catch {
+        std.sys.IoError { path, kind } => {
+            let reason = match kind {
+                .Exists => "destination exists",
+                .Invalid => "invalid command, workspace state, file or link",
+                .Other { code } => "OS error $code",
+                _ => "filesystem error",
+            }
+            std.sys.Stdio.eprintln("bloodwork: $reason at $path")
+            1
+        },
+    }
+}

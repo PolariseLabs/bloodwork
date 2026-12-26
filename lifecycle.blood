@@ -1,0 +1,1068 @@
+namespace bloodwork
+
+// The on-disk workspace name stays a single safe component even for
+// branch names such as feature/payment-flow.
+priv fn slot_branch(slot: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("$slot/branch")? { return name.clone() }
+    let branch = read_marker("$slot/branch")?
+    if branch.is_empty() || branch.starts_with("-") || branch.contains("\n") || branch.contains("\x00") { fail invalid(slot) }
+    branch
+}
+
+priv struct Selection {
+    tip: str,
+    tree: str = "",
+}
+
+priv fn selected_commit(base: Repository, option: str, value: str) -> Selection needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if value.is_empty() || value.starts_with("-") { fail invalid("expected a branch or revision") }
+    if option == "--branch" {
+        // Workspace names already use a restricted subset of valid refs.
+        // Let Git validate other branch spellings before using a ref pattern.
+        if workspace_key(value).is_empty() { let _ = git_with(base.program, base.root, ["check-ref-format", "refs/heads/$value"])? }
+        // show-ref --verify opens loose refs case-insensitively on APFS.
+        // Require the stored spelling and reject indirect branch aliases.
+        let row = git_with(base.program, base.root, ["for-each-ref", "--count=2",
+            "--format=%(refname)%00%(objectname)%00%(symref)%00%(tree)", "refs/heads/$value"])?.split("\x00")
+        if row.len() != 4 || row[0] != "refs/heads/$value" || !row[2].is_empty() {
+            fail invalid("expected the exact name of a local branch: $value")
+        }
+        // Read both IDs from the same ref snapshot. Equal trees can
+        // reuse the index even when the two branches have diverged.
+        return Selection { tip: verified_oid(std.bytes.of_str(row[1]))?,
+            tree: verified_oid(std.bytes.of_str(row[3].trim()))? }
+    }
+    let revision = git_with(base.program, base.root, ["rev-parse", "--verify", "--end-of-options", "${value}^{commit}"])?
+    Selection { tip: verified_oid(std.bytes.of_str(revision.trim()))? }
+}
+
+@derive(Copy)
+priv struct CheckoutPolicy {
+    native: bool,
+    serial: bool,
+}
+
+// Replacing a tree or blob can change checkout bytes without changing
+// the commit's tree ID. Defer those repositories to native Git. A pack
+// can contain replacements even when the loose directory is absent.
+priv fn replacement_refs(base: Repository) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let db = "${base.root}/.git"
+    if present(db, "refs/replace")? { return true }
+    if !present(db, "packed-refs")? { return false }
+    let file = "$db/packed-refs"
+    if std.sys.Fs.stat(file)?.len <= 1048576 {
+        let data = read_marker(file) catch { std.sys.IoError { .. } => return true }
+        return data.contains(" refs/replace/")
+    }
+    !git_with(base.program, base.root, ["for-each-ref", "--count=1", "--format=%(refname)", "refs/replace/"])?.is_empty()
+}
+
+// Native worktree add clears GIT_DIR before post-checkout. Running the
+// hook manually in a linked checkout changes Git discovery in subfolders.
+// Treat conditional config and custom hook locations conservatively.
+priv fn checkout_policy(base: Repository) -> CheckoutPolicy needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("${base.root}/.git/hooks/post-checkout")? || std.sys.Fs.exists("${base.root}/.git/hooks/post-index-change")? { return CheckoutPolicy { native: true, serial: true } }
+    let keys = git_with(base.program, base.root, ["config", "--name-only", "--list", "-z"])?.split("\x00")
+    for key in keys {
+        if key == "core.hookspath" || key.starts_with("hook.") || key.starts_with("includeif.") ||
+            key == "core.worktree" || key == "extensions.refstorage" || key == "extensions.worktreeconfig" { return CheckoutPolicy { native: true, serial: true } }
+    }
+    if replacement_refs(base)? { return CheckoutPolicy { native: true, serial: true } }
+    // Only the repository's own config enables the format extension.
+    // A global, included or command-line value cannot certify that Git
+    // will skip the first upgrade of the shared config file.
+    let serial = false
+    if keys.contains("worktree.userelativepaths") {
+        let enabled = git_with(base.program, base.root, ["config", "--local", "--no-includes",
+            "--type=bool", "--default=false", "--get", "extensions.relativeworktrees"])?
+        if enabled != "true\n" {
+            serial = git_with(base.program, base.root, ["config", "--type=bool", "--get", "worktree.userelativepaths"])? == "true\n"
+        }
+    }
+    CheckoutPolicy { native: false, serial: serial }
+}
+
+priv fn check_extras(base: Repository, root: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    // Include ignored files. A new file might have appeared in a bulk
+    // cloned directory after we inventoried it. Never silently publish it.
+    if !git_with(base.program, root, ["ls-files", "--others", "--directory", "-z"])?.is_empty() {
+        fail invalid("unexpected untracked or ignored files in $root. Inspect the interrupted checkout")
+    }
+}
+
+priv fn verify_revision(base: Repository, root: str, expected: str, head: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Fs.stat(root)?.kind != .Dir || std.sys.Fs.stat("$root/.git")?.kind != .File { fail invalid(root) }
+    let actual = git_with(base.program, root, ["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel",
+        "--revs-only", "HEAD", "--symbolic-full-name", "HEAD", "--"])?
+    if actual != "${base.root}/.git\n$root\n$head\nrefs/heads/$expected\n" {
+        fail invalid("branch moved during checkout, inspect $root")
+    }
+}
+
+priv fn checkout_revision(base: Repository, slot: str, head: str, branch: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process, Darwin } fails { std.sys.IoError } {
+    let name = slot_name(slot)?
+    let repo = base.root
+    let root = "$slot/project"
+    for entry in git_with(base.program, repo, ["ls-tree", "-rz", head.clone()])?.split("\x00") {
+        if entry.starts_with("160000 ") { fail invalid("submodule") }
+        if entry.starts_with("120000 ") {
+            let tab = entry.find("\t") catch { std.NotFound => fail invalid(repo) }
+            let fields = entry[0..tab].clone().split(" ")
+            if fields.len() != 3 { fail invalid(repo) }
+            let target = git_with(base.program, repo, ["cat-file", "blob", fields[2].clone()])?
+            if !contained_link(entry[tab + 1..entry.len()], target) { fail invalid("external symlink in selected commit") }
+        }
+    }
+    let expected = if branch.is_empty() { name.clone() } else { branch.clone() }
+    std.sys.Fs.create_dir_mode("$slot/origin", 448)?
+    record_modules(base, slot)?
+    std.sys.Fs.write_atomic("$slot/git-checkout", std.bytes.of_str("$head\n$expected").view_of())?
+    if branch.is_empty() {
+        let _ = worktree_git(base.program, repo, name, ["-c", "core.ignoreStat=false", "worktree", "add", "--quiet", "-b", name.clone(), root.clone(), head.clone()])?
+    } else {
+        std.sys.Fs.write_atomic("$slot/branch", std.bytes.of_str(branch).view_of())?
+        let _ = worktree_git(base.program, repo, branch, ["-c", "core.ignoreStat=false", "worktree", "add", "--quiet", "--no-guess-remote", root.clone(), branch.clone()])?
+    }
+    verify_revision(base, root, expected, head)?
+    finish_revision(slot)?
+}
+
+priv fn review_base(base: Repository, head: str) -> str needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if base.head.is_empty() || base.head == head { return head.clone() }
+    let command = std.sys.command(base.program)
+    command.args = ["-C", base.root.clone(), "merge-base", base.head.clone(), head.clone()]
+    command.timeout_ns = 30000000000
+    let shared = std.sys.Process.run_status(command)?
+    if shared.status is .Code { code: 0 } { return verified_oid(std.bytes.of_str(shared.stdout.trim()))? }
+    // Only a clean negative answer denotes unrelated histories. A Git
+    // error here would silently hide committed changes from review.
+    if !shared.stderr.is_empty() { std.sys.Stdio.eprintln(shared.stderr) }
+    if shared.status is .Code { code: 1 } && shared.stdout.is_empty() && shared.stderr.is_empty() {
+        if git_with(base.program, base.root, ["rev-parse", "--is-shallow-repository"])? != "false\n" {
+            fail invalid("No review base in shallow history. Deepen the repository and retry.")
+        }
+        return head.clone()
+    }
+    fail invalid("Could not determine the review base. Check the repository and retry.")
+}
+
+priv fn finish_revision(slot: str) needs { std.sys.Fs, Darwin } fails { std.sys.IoError } {
+    let root = "$slot/project"
+    for file in ["bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"] {
+        let saved = "$slot/origin/$file"
+        if present("$slot/origin", file)? {
+            if !same("$root/$file", saved)? { fail invalid(saved) }
+        } else if present(root, file)? { clone_entry("$root/$file", saved)? }
+    }
+    pin_nested(slot, root)?
+    publish_entry("$slot/starting", "$slot/base")?
+    std.sys.Fs.remove("$slot/git-checkout")?
+}
+
+priv fn verify_checkout_marker(base: Repository, slot: str, branch: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let tip = verified_oid(std.bytes.of_str(git_with(base.program, "$slot/project", ["rev-parse", "--verify", "HEAD"])?.trim()))?
+    if read_marker("$slot/git-checkout")? != "$tip\n$branch" { fail invalid(slot) }
+    tip
+}
+
+// A completed two-tree switch already has the selected index. Otherwise
+// only replay an intact source index. Never reset a modified or locked one.
+priv fn resume_transfer(base: Repository, slot: str, branch: str, tip: str) needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let root = "$slot/project"
+    let admin = unlocked_admin(base, root, branch)?
+    let source = verified_oid(std.bytes.of_str(read_marker("$slot/git-source")?))?
+    if std.sys.Fs.stat("$slot/files")?.kind != .Dir || std.sys.Fs.stat("$slot/modules")?.kind != .File { fail invalid(slot) }
+    if !present(admin, "index")? { initial_index(base, root, admin, source)? }
+    if std.sys.Fs.stat("$admin/index")?.kind != .File { fail invalid(admin) }
+    if source != tip && empty_stage(slot)? {
+        let cmd = std.sys.command(base.program)
+        cmd.args = ["-C", root.clone(), "diff-index", "--quiet", "--cached", tip.clone(), "--"]
+        cmd.timeout_ns = 30000000000
+        if std.sys.Process.run_status(cmd)?.status is .Code { code: 0 } { return }
+    }
+    let _ = git_with(base.program, root, ["diff-index", "--quiet", "--cached", source.clone(), "--"])?
+    for entry in git_with(base.program, root, ["ls-files", "-v", "-z"])?.split("\x00") {
+        if !entry.is_empty() && !entry.starts_with("H ") { fail invalid(root) }
+    }
+    resume_files("$slot/files", root)?
+    check_extras(base, root)?
+    // A retry may replace these files in the two-tree checkout below.
+    if !exact_files(root, admin, source.len() / 2)? && !compare_contents(root, admin, Comparison { program: base.program.clone(), revision: source.clone() })? { fail invalid("inspect changes in $root before recovery") }
+    let _ = git_with(base.program, root, ["update-index", "--refresh"])?
+    let _ = git_with(base.program, root, ["diff-files", "--quiet", "--"])?
+    if source != tip {
+        let pinned = Repository { root: base.root.clone(), program: base.program.clone(), head: source.clone() }
+        update_files(pinned, root, tip)?
+    }
+}
+
+// Failed native checkouts have no transfer marker. Never rerun hooks or
+// repair their index. Both paths require a clean tree before publication.
+priv fn recover_revision(base: Repository, slot: str, name: str) needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let root = "$slot/project"
+    let branch = slot_branch(slot, name)?
+    verify_branch(base, root, branch)?
+    let tip = verify_checkout_marker(base, slot, branch)?
+    if std.sys.Fs.stat("$slot/origin")?.kind != .Dir ||
+        std.sys.Fs.stat("$slot/starting")?.kind != .File { fail invalid(slot) }
+    let _ = verified_oid(std.sys.Fs.read("$slot/starting")?)?
+    let transfer = present(slot, "git-source")?
+    if transfer { resume_transfer(base, slot, branch, tip)? }
+    if present(slot, "files")? && !empty_stage(slot)? { fail invalid(slot) }
+    let _ = require_clean_workspace(base, slot, branch, false)?
+    verify_revision(base, root, branch, tip)?
+    if transfer { std.sys.Fs.remove("$slot/git-source")? }
+    finish_revision(slot)?
+    std.sys.Stdio.write_out("$root\n")?
+}
+
+// A verified source index has only regular files. Let Git perform a
+// two-tree checkout for small regular changes. Use a native checkout for
+// links, submodules, changed conversion rules or mostly different trees.
+priv fn small_delta(base: Repository, head: str, files: u64) -> bool needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let raw = git_with(base.program, base.root, ["diff-tree", "-r", "--raw", "--no-commit-id", "--no-renames",
+        "--ignore-submodules=none", "-z", base.head.clone(), head.clone(), "--"])?
+    if raw.is_empty() { return true }
+    if !raw.ends_with("\x00") { return false }
+    let parts = raw.split("\x00")
+    if parts.len() % 2 != 1 || parts.len() / 2 * 4 > files || raw.len() > 65536 { return false }
+    let paths = Vec.new<str>()
+    for i in 0..parts.len() / 2 {
+        paths.push(parts[2 * i + 1].clone())
+        let record = parts[2 * i].split(" ")
+        if record.len() != 5 || (record[1] != "100644" && record[1] != "100755" && record[1] != "000000") { return false }
+        let path = std.text.ascii_lower_str(parts[2 * i + 1])
+        if path.is_empty() || path == ".gitattributes" || path.ends_with("/.gitattributes") { return false }
+    }
+    plain_changes(base, paths, "")?
+}
+
+priv fn plain_changes(base: Repository, paths: Vec<str>, stage: str) -> bool needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let attrs: Vec<str> = ["check-attr", "-z", "--cached", "filter", "text", "eol", "crlf", "working-tree-encoding", "ident", "--"]
+    for path in paths { attrs.push(path.clone()) }
+    // A conversion filter or forced line ending can legitimately leave a
+    // freshly checked out file dirty. Preserve native Git behavior there.
+    let rules = if stage.is_empty() { git_with(base.program, base.root, move attrs)? }
+        else { preparation_git(base, stage, move attrs)? }
+    let values = rules.split("\x00")
+    if values.len() != paths.len() * 6 * 3 + 1 { return false }
+    for i in 0..values.len() / 3 {
+        let value = values[3 * i + 2]
+        if value != "unspecified" && value != "unset" && !(values[3 * i + 1] == "text" && value == "auto") { return false }
+    }
+    true
+}
+
+// Verify both ends of the registration and its pinned branch.
+// Ask Git to resolve symbolic refs and nonstandard layouts.
+priv fn pinned_branch(base: Repository, root: str, branch: str, tip: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let db = "${base.root}/.git"
+    !worktree_admin(base.root, root, branch)?.is_empty() && matches_tip(db, branch, tip)?
+}
+
+priv fn check_transfer(base: Repository, root: str, branch: str, tip: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if pinned_branch(base, root, branch, tip) catch { std.sys.IoError { .. } => false } { return }
+    verify_revision(base, root, branch, tip)?
+}
+
+// Git normally writes a complete cache-tree after a two-tree checkout.
+// Reuse the same strict v2 check as a source clone. Only the tree pinned
+// by the original branch lookup can certify the resulting private index.
+priv fn switched_index(base: Repository, root: str, head: str, path: str, stamp: i64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if base.target != head || base.target_tree.len() != 40 || head.len() != 40 { return false }
+    let target = Repository { program: base.program.clone(), root: root.clone(), head: head.clone(), tree: base.target_tree.clone() }
+    let tracked = Set.new<str>()
+    let restore = Vec.new<str>()
+    let data = std.sys.Fs.read(path)?
+    if !scan_index(target, data.view_of(), stamp, mut tracked, mut restore, false)? { return false }
+    let extras = ""
+    let count = extra_paths(root, "", tracked, mut extras)?
+    count == indexed(data.view_of(), 8) && extras == "? .git\x00"
+}
+
+// Update only the registered worktree. Never reset a checkout, reuse a
+// caller's index, or merge local changes into the selected branch.
+priv fn update_files(base: Repository, root: str, head: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    // Do not let core.ignoreStat hide files just written by this checkout.
+    let _ = git_with(base.program, root, ["-c", "core.ignoreStat=false", "read-tree", "-m", "-u", base.head.clone(), head.clone()])?
+    let admin = registered_admin(base.root, root)?
+    if admin.is_empty() { fail invalid(root) }
+    let path = "$admin/index"
+    let before = std.sys.Fs.stat(path)?
+    if before.kind != .File || !operation_marker(base, root, admin, false)?.is_empty() { fail invalid(admin) }
+    let verified = before.len <= 16777216 && (switched_index(base, root, head, path, before.modified.ns) catch { std.sys.IoError { .. } => false })
+    if !verified {
+        // Unusual formats, ambiguous timestamps and recovery without
+        // a pinned tree still need Git's index and file comparisons.
+        if !visible_entries(base, root, admin, head.len() / 2)? { fail invalid("hidden index entries at $root") }
+        scope {
+            let index = fork { try git_with(base.program, root, ["-c", "core.fsmonitor=false", "diff-index", "--quiet", "--cached", head.clone(), "--"]) }
+            let files = fork { try git_with(base.program, root, ["-c", "core.fsmonitor=false", "-c", "core.filemode=true", "diff-files", "--quiet", "--"]) }
+            let extras = try check_extras(base, root)
+            let staged = std.tasks.Task.join_ok(move index)
+            let working = std.tasks.Task.join_ok(move files)
+            match staged { .Ok(_) => {}, .Err(e) => fail e }
+            match working { .Ok(_) => {}, .Err(e) => fail e }
+            match extras { .Ok(_) => {}, .Err(e) => fail e }
+        }
+    }
+    let after = std.sys.Fs.stat(path)?
+    if after.kind != .File || after.dev != before.dev || after.inode != before.inode ||
+        after.len != before.len || after.changed.ns != before.changed.ns ||
+        !operation_marker(base, root, admin, false)?.is_empty() { fail invalid("index changed during checkout at $root") }
+}
+
+// Have Git reconcile a private copy of the source index with the chosen commit.
+// A one-tree merge keeps cached stats only for matching blobs and modes.
+// All checkout and refresh commands here operate on temporary files.
+priv fn preparation_git(base: Repository, stage: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.cwd = "$stage/files"
+    cmd.args = ["GIT_INDEX_FILE=$stage/index", "GIT_DIR=${base.root}/.git", "GIT_WORK_TREE=$stage/files", base.program.clone(),
+        "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false", "-c", "core.hooksPath=/dev/null", "-c", "core.fileMode=true", "-c", "core.ignoreStat=false"]
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.timeout_ns = 180000000000
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 0 }) { fail invalid(stage) }
+    result.stdout
+}
+
+priv fn prepare_revision(base: Repository, stage: str, mut tracked: Set<str>) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let repo = base.root
+    let source = "$repo/.git/index"
+    let stamp = std.sys.Fs.stat(source)?.modified.ns
+    let snapshot = std.sys.Fs.read(source)?
+    if !v2_header(snapshot.view_of()) { return [] }
+    std.sys.Fs.write("$stage/index", snapshot)?
+    std.sys.Fs.create_dir_mode("$stage/files", 448)?
+    let _ = preparation_git(base, stage, ["read-tree", "-m", "--no-sparse-checkout", base.head.clone()])?
+    let restore = Vec.new<str>()
+    let raw = std.sys.Fs.read("$stage/index")?
+    if !scan_index(base, raw.view_of(), stamp, mut tracked, mut restore, true)? { return [] }
+    let inventory = ""
+    let _ = extra_paths(repo, "", tracked, mut inventory)?
+    for entry in inventory.split("\x00") {
+        let lower = std.text.ascii_lower_str(entry)
+        if lower == "? .gitattributes" || lower.ends_with("/.gitattributes") { return [] }
+    }
+    let skip = Set.new<str>()
+    let checkout: Vec<str> = ["checkout-index", "-u", "--"]
+    let bytes: u64 = 0
+    for path in restore {
+        let lower = std.text.ascii_lower_str(path)
+        bytes += path.len() + 1
+        if bytes > 65536 || lower == ".gitattributes" || lower.ends_with("/.gitattributes") || lower.split("/").contains("node_modules") { return [] }
+        inventory.push("? $path\x00")
+        let _ = skip.insert(path.clone())
+        checkout.push(path.clone())
+    }
+    if !restore.is_empty() && !plain_changes(base, restore, stage)? { return [] }
+    remove_empty("$stage/files")?
+    // Inventory is relative to the committed tree. A whole directory of
+    // staged additions is excluded, even if the source index tracks it.
+    stage_inventory(repo, stage, inventory, false)?
+    // Let Git check out missing paths before seeding clone stats. On a
+    // new source Git may otherwise reread every clone in this index write.
+    let restored: Vec<u8> = if !restore.is_empty() {
+        let _ = preparation_git(base, stage, move checkout)?
+        std.sys.Fs.read("$stage/index")?
+    } else { [] }
+    let size = raw.len()
+    if !prime_entries(repo, "$stage/files", mut raw.slice_mut(0, size), skip, restored.view_of())? { return [] }
+    let digest = std.crypto.sha1(raw[0..size - 20])
+    for i in 0..20 { raw[size - 20 + i] = digest[i] }
+    std.sys.Fs.write_atomic("$stage/index", raw.view_of())?
+    // Confirm both index and working tree before creating any branch.
+    let _ = preparation_git(base, stage, ["diff-index", "--cached", "--quiet", base.head.clone(), "--"])?
+    let extras = ""
+    let count = extra_paths("$stage/files", "", tracked, mut extras)?
+    if !extras.is_empty() || count != indexed(raw.view_of(), 8) { return [] }
+    raw
+}
+
+priv fn same_checkout_tree(base: Repository, head: str) -> bool {
+    head == base.head || (!base.tree.is_empty() && base.tree == base.target_tree)
+}
+
+priv fn matching_attributes(base: Repository, head: str) -> bool needs { std.tasks.Tasks, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let rules = ":(glob,icase)**/.gitattributes"
+    let args: Vec<str> = ["diff-index", "--cached", "--no-renames", "--name-only", "-z", head.clone(), "--", rules.clone()]
+    if same_checkout_tree(base, head) { return git_with(base.program, base.root, move args)?.is_empty() }
+    scope {
+        let history = fork { try git_with(base.program, base.root, ["diff-tree", "-r", "--no-commit-id", "--no-renames",
+            "--name-only", "-z", base.head.clone(), head.clone(), "--", rules.clone()]) }
+        let staged = try git_with(base.program, base.root, move args)
+        let diff = match std.tasks.Task.join_ok(move history) { .Ok(value) => value, .Err(e) => fail e }
+        let index = match staged { .Ok(value) => value, .Err(e) => fail e }
+        diff.is_empty() && index.is_empty()
+    }
+}
+
+priv fn repair_checkout(base: Repository, slot: str, branch: str, attributes_checked: bool) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    if !base.can_clone || base.head.len() != 40 { return false }
+    for item in ["info/sparse-checkout", "index.lock", "MERGE_HEAD", "rebase-apply", "rebase-merge", "hooks/post-index-change"] {
+        if present("${base.root}/.git", item) catch { std.sys.IoError { .. } => true } { return false }
+    }
+    // Identical blob IDs can require different working bytes. In
+    // particular, a locally deleted attributes file may also be absent
+    // from the target tree while still having affected source files.
+    let head = if base.target.is_empty() { base.head.clone() } else { base.target.clone() }
+    if !attributes_checked && !matching_attributes(base, head)? { return false }
+    // Keep the launching HEAD for drift and review checks. Populate the
+    // private index directly from the selected commit, including when
+    // local edits overlap an existing branch's changes.
+    let chosen = if head == base.head { base.clone() } else {
+        let tree = if base.target_tree.is_empty() {
+            git_with(base.program, base.root, ["rev-parse", "--verify", "${base.target}^{tree}"])?
+        } else { base.target_tree.clone() }
+        Repository { program: base.program.clone(), root: base.root.clone(), head: base.target.clone(),
+            tree: verified_oid(std.bytes.of_str(tree.trim()))? }
+    }
+    let stage = "$slot/prepare"
+    std.sys.Fs.create_dir_mode(stage, 448)?
+    let tracked = Set.new<str>()
+    let prepared = prepare_revision(chosen, stage, mut tracked) catch { std.sys.IoError { .. } => [] }
+    if prepared.is_empty() {
+        std.sys.Fs.remove_tree(stage)?
+        return false
+    }
+    for name in ["files", "modules", "origin"] { std.sys.Fs.rename("$stage/$name", "$slot/$name")? }
+    std.sys.Fs.remove("$stage/index")?
+    remove_empty(stage)?
+    finish_transfer(base, slot, chosen.head, branch, prepared, tracked, true)?
+    true
+}
+
+priv fn open_revision(base: Repository, slot: str, args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process, Darwin } fails { std.sys.IoError } {
+    let head = base.target
+    if head.is_empty() { fail invalid("Workspace changed during launch. Retry from the main checkout.") }
+    let branch = if args[2] == "--branch" { args[3].clone() } else { "" }
+    let inventory = ""
+    let tracked = Set.new<str>()
+    let delta = !same_checkout_tree(base, head)
+    let original = source_index(base, mut inventory, mut tracked)
+    let ancestor = head.clone()
+    let transfer = !original.is_empty() && base.can_clone
+    let checked = false
+    let repair = original.is_empty() && base.can_clone && base.head.len() == 40
+    if repair && !branch.is_empty() && head != base.head {
+        // Ancestry and attribute comparisons are independent. Neither
+        // may fail silently or run across creation of the private stage.
+        scope {
+            let history = fork { try review_base(base, head) }
+            let matches = try matching_attributes(base, head)
+            ancestor = match std.tasks.Task.join_ok(move history) { .Ok(value) => value, .Err(e) => fail e }
+            repair = match matches { .Ok(value) => value, .Err(e) => fail e }
+            checked = true
+        }
+    } else if transfer && delta && !branch.is_empty() {
+        // Both queries use only the pinned commits and the source
+        // index. Join them before staging or registering anything.
+        scope {
+            let history = fork { try review_base(base, head) }
+            let changes = try small_delta(base, head, indexed(original.view_of(), 8))
+            ancestor = match std.tasks.Task.join_ok(move history) { .Ok(value) => value, .Err(e) => fail e }
+            transfer = match changes { .Ok(value) => value, .Err(e) => fail e }
+        }
+    } else {
+        if !branch.is_empty() { ancestor = review_base(base, head)? }
+        if transfer && delta { transfer = small_delta(base, head, indexed(original.view_of(), 8))? }
+    }
+    // Pin the review base once for all three registration paths.
+    // A failed hook can leave a complete registered worktree behind.
+    std.sys.Fs.write_atomic("$slot/starting", std.bytes.of_str(ancestor).view_of())?
+    if repair && repair_checkout(base, slot, branch, checked)? { return }
+    if !transfer { return checkout_revision(base, slot, head, branch)? }
+    for path in ["info/sparse-checkout", "index.lock", "MERGE_HEAD", "rebase-apply", "rebase-merge"] {
+        if std.sys.Fs.exists("${base.root}/.git/$path")? { return checkout_revision(base, slot, head, branch)? }
+    }
+    stage_inventory(base.root, slot, inventory, false)?
+    finish_transfer(base, slot, head, branch, original, tracked, false)?
+}
+
+priv fn finish_transfer(base: Repository, slot: str, head: str, branch: str, original: Vec<u8>, tracked: Set<str>, prepared: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let expected = if branch.is_empty() { slot_name(slot)? } else { branch.clone() }
+    let root = "$slot/project"
+    if !same_head(base) && git_with(base.program, base.root, ["rev-parse", "--verify", "HEAD"])?.trim() != base.head {
+        fail invalid("Base moved during launch")
+    }
+    // Pin the two commits before registration. Recovery must distinguish
+    // an interrupted file transfer from a failed native checkout.
+    std.sys.Fs.write_atomic("$slot/git-checkout", std.bytes.of_str("$head\n$expected").view_of())?
+    // A repaired stage already contains the final tree. A clean clone
+    // may still need a two-tree switch, including after interruption.
+    let source = if prepared || same_checkout_tree(base, head) { head.clone() } else { base.head.clone() }
+    std.sys.Fs.write_atomic("$slot/git-source", std.bytes.of_str(source).view_of())?
+    let snapshot = if prepared { original.clone() } else { stage_index(base, slot, original)? }
+    if branch.is_empty() {
+        let _ = worktree_git(base.program, base.root, expected, ["worktree", "add", "--quiet", "--no-checkout", "-b", expected.clone(), root.clone(), head.clone()])?
+    } else {
+        std.sys.Fs.write_atomic("$slot/branch", std.bytes.of_str(branch).view_of())?
+        let args: Vec<str> = ["worktree", "add", "--quiet", "--no-checkout", "--no-guess-remote", root.clone(), branch.clone()]
+        if branch == slot_name(slot)? {
+            parallel_git(base, root, branch, args)?
+        } else {
+            let _ = worktree_git(base.program, base.root, branch, move args)?
+        }
+    }
+    check_transfer(base, root, expected, head)?
+    let seeded = publish_files(base, slot, expected, source, move snapshot)?
+    verify_files(base, root, original, tracked, seeded)?
+    if !seeded { let _ = git_with(base.program, root, ["update-index", "--refresh"])? }
+    if head != source { update_files(base, root, head)? }
+    check_transfer(base, root, expected, head)?
+    std.sys.Fs.remove("$slot/git-source")?
+    finish_revision(slot)?
+}
+
+@derive(std.Json)
+priv struct WorkspaceInfo {
+    name: str,
+    branch: str,
+    path: str,
+    state: str,
+    packages: str,
+}
+
+// A clean status can conceal changes under assume-unchanged and
+// skip-worktree. Recognize only ordinary full index entries here.
+// Git handles extended flags, split indexes and unknown layouts.
+priv fn ordinary_files(root: str, v: [u8], oid_bytes: u64) -> bool needs { std.sys.Fs } {
+    if !v2_header(v) || (oid_bytes != 20 && oid_bytes != 32) { return false }
+    let end = v.len() - oid_bytes
+    let at: u64 = 12
+    let fixed = 42 + oid_bytes
+    for _ in 0..indexed(v, 8) {
+        // Superproject flags tell us nothing about hidden submodule edits.
+        if at + fixed >= end || indexed(v, at + 24) == 0xe000 { return false }
+        let flags = v[at + fixed - 2].to_u64() * 256 + v[at + fixed - 1].to_u64()
+        if flags == 0 || flags >= 4095 || at + fixed + flags >= end || v[at + fixed + flags] != 0 { return false }
+        let path = std.text.from_utf8_slice(v[at + fixed..at + fixed + flags]) catch { std.Malformed { .. } => return false }
+        if path.starts_with("/") || path.split("/").contains("..") { return false }
+        let file = std.sys.Fs.stat("$root/$path") catch { std.sys.IoError { .. } => return false }
+        if indexed(v, at + 24) == 0xa000 {
+            // Compare the link itself. The target may be absent or edited.
+            if file.kind != .Symlink || !matches_stat(v, at, file) { return false }
+        } else if !matches_entry(v, at, file) { return false }
+        at += ((fixed + flags + 8) / 8) * 8
+    }
+    // A split index can hide unchanged entries in the shared file.
+    while at + 8 <= end {
+        if v[at] < 65 || v[at] > 90 { return false }
+        at += 8 + indexed(v, at + 4)
+    }
+    at == end
+}
+
+priv struct Comparison {
+    program: str = "git",
+    revision: str = "HEAD",
+    checkout: bool = false,
+}
+
+// Clean conversion can report an untouched historical blob as changed
+// (for example, CRLF bytes under a later text rule). During setup only,
+// accept a regular file with the exact committed mode and raw blob ID.
+// Never apply this exception to removal, merging or replacing local work.
+priv fn raw_checkout(root: str, program: str, diff: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if diff.is_empty() || !diff.ends_with("\x00") { return false }
+    let parts = diff.split("\x00")
+    if parts.len() % 2 != 1 { return false }
+    for i in 0..parts.len() / 2 {
+        let fields = parts[2 * i].split(" ")
+        let path = parts[2 * i + 1]
+        if fields.len() != 5 || fields[4] != "M" || path.is_empty() || path.starts_with("/") || path.split("/").contains("..") { return false }
+        let file = std.sys.Fs.stat("$root/$path")?
+        if file.kind != .File { return false }
+        let mode = if file.mode.to_u64() & 64 == 0 { "100644" } else { "100755" }
+        if fields[0] != ":$mode" || fields[1] != mode { return false }
+        let oid = git_with(program, root, ["hash-object", "--no-filters", "--", path.clone()])?
+        if verified_oid(std.bytes.of_str(oid.trim()))? != fields[2] { return false }
+    }
+    true
+}
+
+// Git can miss a same-size rewrite that preserves mtime, even with
+// trustctime enabled on builds that compare whole seconds. If the index
+// cannot confirm exact stat data, compare against a fresh index without cached
+// timestamps. Never refresh the real index or run its update hook.
+priv fn compare_contents(root: str, admin: str, against: Comparison) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = "$admin/bloodwork-check-${std.sys.Process.pid()}"
+    let file = std.sys.Fs.open(path, .CreateNew)?
+    std.sys.Fs.close_quiet(move file)
+    defer std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodwork: inspect $path") }
+    for step in 0..2 {
+        let cmd = std.sys.command("/usr/bin/env")
+        cmd.cwd = root.clone()
+        cmd.args = ["GIT_INDEX_FILE=$path", against.program.clone(), "--no-optional-locks", "-c", "core.fsmonitor=false",
+            "-c", "core.splitIndex=false", "-c", "core.hooksPath=/dev/null", "-c", "core.filemode=true",
+            "-c", "core.ignoreStat=false", "-c", "core.sparseCheckout=false", "-c", "diff.autoRefreshIndex=true"]
+        let args: Vec<str> = if step == 0 { ["read-tree", "--no-sparse-checkout", against.revision.clone()] }
+            else if against.checkout { ["-c", "core.safecrlf=false", "diff", "--raw", "--exit-code", "--no-abbrev", "--no-renames", "-z", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--"] }
+            else { ["diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--"] }
+        for arg in args { cmd.args.push(arg.clone()) }
+        cmd.timeout_ns = 180000000000
+        let result = std.sys.Process.run_status(cmd)?
+        if step == 1 && against.checkout && result.status is .Code { code: 1 } && result.stderr.is_empty() {
+            return raw_checkout(root, against.program, result.stdout)?
+        }
+        if !(result.status is .Code { code: 0 }) { return false }
+    }
+    true
+}
+
+priv fn exact_files(root: str, admin: str, oid_bytes: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$admin/index"
+    let index = std.sys.Fs.stat(path)?
+    if index.kind != .File { fail invalid(path) }
+    if index.len > 16777216 { return false }
+    let contents = std.sys.Fs.read(path)?
+    ordinary_files(root, contents.view_of(), oid_bytes)
+}
+
+priv fn visible_entries(base: Repository, root: str, admin: str, oid_bytes: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if exact_files(root, admin, oid_bytes)? { return true }
+    let files = git_with(base.program, root, ["--no-optional-locks", "-c", "core.fsmonitor=false", "ls-files", "-v", "--stage", "-z"])?
+    for entry in files.split("\x00") {
+        if !entry.is_empty() && (!entry.starts_with("H ") || entry.starts_with("H 160000 ")) { return false }
+    }
+    compare_contents(root, admin, Comparison { program: base.program.clone() })?
+}
+
+priv fn describe_workspace(base: Repository, store: str, name: str) -> WorkspaceInfo needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let key = workspace_key(name)
+    let slot = "$store/$key"
+    let root = "$slot/project"
+    let info = WorkspaceInfo { name: name.clone(), branch: "", path: root.clone(), state: "busy", packages: "unknown" }
+    let lock = std.sys.Fs.open("$store/.$key.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .SharedNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return info,
+        e => fail e,
+    }
+    info.branch = slot_branch(slot, name)?
+    if std.sys.Fs.exists("$slot/volume.sparseimage")? {
+        info.path = "$slot/fs/project"
+        info.packages = "frozen"
+        if !mounted(slot)? { info.state = "asleep"; return info }
+        root = info.path.clone()
+    }
+    if present(slot, ".retiring")? || std.sys.Fs.exists("$slot/starting")? || std.sys.Fs.exists("$slot/.borrow")? {
+        info.state = "interrupted"
+        return info
+    }
+    if !std.sys.Fs.exists(root)? { info.state = "missing"; return info }
+    if std.sys.Fs.stat(root)?.kind != .Dir { fail invalid(root) }
+    if info.packages == "frozen" { check_owner(base.root, root)? }
+    let admin = registered_admin(base.root, root)?
+    if admin.is_empty() { fail invalid(root) }
+    let marker = operation_marker(base, root, admin, info.packages == "frozen")?
+    let prior = std.sys.Fs.stat("$admin/index")?
+    if prior.kind != .File { fail invalid(admin) }
+    let report = git_with(base.program, root, ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.filemode=true",
+        "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--untracked-files=normal", "--ignore-submodules=none", "-z"])?
+    let revision = ""
+    let expected = info.branch.clone()
+    info.branch = ""
+    info.state = "clean"
+    for entry in report.split("\x00") {
+        if entry.is_empty() { continue }
+        // Once a file appears all headers have been read. A rename's
+        // second path can look exactly like another branch header.
+        if !entry.starts_with("# ") { info.state = "dirty"; break }
+        if entry.starts_with("# branch.oid ") && entry != "# branch.oid (initial)" {
+            revision = verified_oid(std.bytes.of_str(entry[13..entry.len()]))?
+        }
+        if entry.starts_with("# branch.head ") && entry != "# branch.head (detached)" {
+            info.branch = entry[14..entry.len()].clone()
+        }
+    }
+    // Git also permits a literal branch named "(detached)".
+    if info.branch.is_empty() && report.contains("# branch.head (detached)\x00") &&
+        git_with(base.program, root, ["rev-parse", "--symbolic-full-name", "--verify", "HEAD"])? == "refs/heads/(detached)\n" {
+        info.branch = "(detached)"
+    }
+    let origin = verified_oid(std.bytes.of_str(read_marker("$slot/base")?))?
+    if info.branch != expected || origin.len() != revision.len() || !marker.is_empty() ||
+        (info.state == "clean" && !visible_entries(base, root, admin, revision.len() / 2)?) {
+        info.state = "inspect"
+    }
+    // A simultaneous external Git writer can replace the index while
+    // status is reading it. Do not label the older snapshot clean.
+    if info.state == "clean" {
+        // A soft reset can move HEAD without writing the index.
+        check_transfer(base, root, expected, revision) catch {
+            std.sys.IoError { .. } => { info.state = "inspect" },
+        }
+        let current = std.sys.Fs.stat("$admin/index")?
+        if current.kind != .File || current.inode != prior.inode || current.dev != prior.dev ||
+            current.changed.ns != prior.changed.ns || current.len != prior.len ||
+            !operation_marker(base, root, admin, info.packages == "frozen")?.is_empty() { info.state = "inspect" }
+    }
+    if info.packages != "frozen" {
+        info.packages = if !present(slot, "modules")? { "unsafe" }
+            else { package_state(slot) catch { std.sys.IoError { .. } => "unsafe" } }
+        if info.packages == "service-lock-changed" { info.packages = "lock-changed" }
+        if info.packages == "unsafe" || info.packages == "missing" { info.state = "inspect" }
+        if present(slot, ".hydrating")? && !present(slot, "complete")? { info.state = "interrupted" }
+    }
+    info
+}
+
+priv fn workspace_status(base: Repository, store: str, json: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let names = Vec.new<str>()
+    if std.sys.Fs.exists(store)? {
+        if std.sys.Fs.stat(store)?.kind != .Dir { fail invalid(store) }
+        for entry in std.sys.Fs.list(store)? {
+            if entry.kind != .Dir { continue }
+            let name = workspace_name(entry.name)
+            if !name.is_empty() { names.push(move name) }
+        }
+    }
+    names.sort()
+    let rows = Vec.new<WorkspaceInfo>()
+    if !json { std.sys.Stdio.write_out("name\tbranch\tstate\tpackages\tpath\n")? }
+    let workers = if names.len() > 8 { 8 } else { names.len() }
+    if workers > 0 {
+        let groups = std.tasks.run_workers(workers) { i =>
+            let group = Vec.new<WorkspaceInfo>()
+            for j in i * names.len() / workers..(i + 1) * names.len() / workers {
+                let name = names[j]
+                let info = describe_workspace(base, store, name) catch {
+                    std.sys.IoError { .. } => WorkspaceInfo { name: name.clone(), branch: "", state: "inspect", path: "$store/${workspace_key(name)}/project", packages: "unknown" },
+                }
+                group.push(move info)
+            }
+            group
+        }
+        for group in groups {
+            for info in group {
+                if !json { std.sys.Stdio.write_out("${info.name}\t${info.branch}\t${info.state}\t${info.packages}\t${info.path}\n")? }
+                rows.push(info.clone())
+            }
+        }
+    }
+    if json { std.sys.Stdio.write_out("${std.json.encode(rows)}\n")? }
+}
+
+priv fn empty_stage(slot: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat("$slot/files")?.kind == .Dir && std.sys.Fs.list("$slot/files")?.is_empty()
+}
+
+// Only known metadata is disposable. Preserve unexpected files (including
+// interrupted installations) in a sibling directory for manual inspection.
+priv fn retire_metadata(slot: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for item in std.sys.Fs.list(slot)? {
+        let key = item.name
+        if key == "files" && empty_stage(slot)? { continue }
+        if key == ".node-compile" && item.kind == .Dir {
+            let _ = check_cache("$slot/$key", std.sys.Fs.stat(slot)?.dev)?
+            continue
+        }
+        if key == "origin" && item.kind == .Dir {
+            for file in std.sys.Fs.list("$slot/origin")? {
+                if file.name == ".nested-locks" && file.kind == .File {
+                    let pin = read_marker("$slot/origin/.nested-locks") catch {
+                        std.sys.IoError { .. } => { preserve_setup(slot)?; return },
+                    }
+                    if pin.starts_with("nested-1\n") { continue }
+                }
+                if file.kind != .File || !("bun.lock bun.lockb package-lock.json pnpm-lock.yaml yarn.lock".split(" ")).contains(file.name) {
+                    preserve_setup(slot)?
+                    return
+                }
+            }
+            continue
+        }
+        if item.kind != .File || !("base modules branch .run.lock complete".split(" ")).contains(key) {
+            preserve_setup(slot)?
+            return
+        }
+    }
+    std.sys.Fs.remove_tree(slot)?
+}
+
+// Reftable uses a deliberately invalid loose HEAD. Verify the backlink
+// just as for files, then ask Git to resolve the worktree's real HEAD.
+// Keep the raw-index fast path restricted to ordinary file-backed refs.
+priv fn lifecycle_admin(base: Repository, root: str, branch: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if !present("${base.root}/.git", "reftable")? { return worktree_admin(base.root, root, branch)? }
+    let admin = registered_admin(base.root, root)?
+    if admin.is_empty() || read_marker("$admin/HEAD")? != "ref: refs/heads/.invalid\n" ||
+        git_with(base.program, root, ["rev-parse", "--show-ref-format"])? != "reftable\n" { return "" }
+    verify_branch(base, root, branch)?
+    admin
+}
+
+priv fn operation_file(admin: str, frozen: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in ["locked", "index.lock", "HEAD.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_AUTOSTASH", "rebase-apply", "rebase-merge", "sequencer", "BISECT_START"] {
+        // Sleeping volumes are intentionally protected from Git pruning.
+        if frozen && file == "locked" { continue }
+        if present(admin, file)? { return file.clone() }
+    }
+    ""
+}
+
+// In reftable repositories, a single paused cherry-pick or revert
+// can have no sequencer directory or on-disk marker. Ask Git from
+// this worktree, since the operation belongs to its own HEAD.
+priv fn operation_marker(base: Repository, root: str, admin: str, frozen: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let file = operation_file(admin, frozen)?
+    if !file.is_empty() || !present("${base.root}/.git", "reftable")? { return file }
+    git_with(base.program, root, ["for-each-ref", "--include-root-refs", "--count=1", "--format=%(refname)",
+        "CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_AUTOSTASH"])?.trim()
+}
+
+priv fn unlocked_admin(base: Repository, root: str, branch: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let admin = lifecycle_admin(base, root, branch)?
+    if admin.is_empty() { fail invalid("unverified worktree registration at $root") }
+    let marker = operation_marker(base, root, admin, false)?
+    if !marker.is_empty() { fail invalid("Git operation or lock at $admin/$marker") }
+    admin
+}
+
+// A service lock describes its own graph. Neither service drift nor a
+// missing historical service stamp changes ownership of a recorded root.
+// A missing root or a changed root lock still requires inspection.
+priv fn private_installation(state: str) -> bool {
+    state == "private" || state == "private-unverified" || state == "service-lock-changed"
+}
+
+priv fn require_clean_workspace(base: Repository, slot: str, branch: str, discard: bool) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let detachable = false
+    let root = "$slot/project"
+    let admin = unlocked_admin(base, root, branch)?
+    if std.sys.Fs.stat("$admin/index")?.kind != .File { fail invalid(admin) }
+    let modules = read_marker("$slot/modules")?.split("\x00")
+    // A successful install may have created the first package directory
+    // in a workspace whose source had no installation to copy.
+    if !modules.contains("node_modules") && present(slot, "complete")? {
+        let record = read_marker("$slot/complete")?
+        if record.ends_with("\x00manager-1\x00") && record.split("\x00").contains("node_modules") &&
+            private_installation(package_state(slot)?) {
+            modules.push("node_modules")
+        }
+    }
+    // Do not rely on status alone. Git normally ignores e.g. local .env
+    // files and can hide edits behind assume-unchanged / skip-worktree.
+    for entry in git_with(base.program, root, ["-c", "core.fsmonitor=false", "ls-files", "-v", "--stage", "--others", "--directory", "-z"])?.split("\x00") {
+        if entry.is_empty() { continue }
+        if entry.starts_with("? ") {
+            let path = entry[2..entry.len()]
+            if path.ends_with("/") {
+                let dir = path[0..path.len() - 1].clone()
+                if (dir == "node_modules" || dir.ends_with("/node_modules")) && modules.contains(dir) {
+                    if discard && present(root, dir)? && std.sys.Fs.stat("$root/$dir")?.kind == .Dir {
+                        if dir == "node_modules" { detachable = true }
+                        continue
+                    }
+                    if present(slot, "starting")? { fail invalid("move $path out of the workspace before retrying recovery") }
+                    fail invalid("private dependencies at $path. Inspect them before adding --discard-packages")
+                }
+            }
+            fail invalid("untracked or ignored path $path. Move it out or commit it first")
+        }
+        if !entry.starts_with("H ") || entry.starts_with("H 160000 ") { fail invalid("special index flags or submodule at $root") }
+    }
+    if !git_with(base.program, root, ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.filemode=true", "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"])?.is_empty() {
+        fail invalid("pending changes in $root. Commit or move them first")
+    }
+    let marker = if present(slot, "starting")? { "starting" } else { "base" }
+    let oid = verified_oid(std.bytes.of_str(read_marker("$slot/$marker")?))?
+    if !exact_files(root, admin, oid.len() / 2)? && !compare_contents(root, admin, Comparison { program: base.program.clone() })? {
+        fail invalid("could not verify tracked files against HEAD at $root. Inspect local edits before removal")
+    }
+    detachable
+}
+
+// Use RENAME_EXCL for checkout files, indexes and package moves.
+// Never replace an existing path, including an empty directory.
+priv fn publish_entry(src: str, dst: str) needs { Darwin } fails { std.sys.IoError } {
+    provide { std.mem.Arena } {
+        try {
+            let _ = Darwin.move_exclusive(std.ffi.CStr.from_str(src)?, std.ffi.CStr.from_str(dst)?, 4)?
+        } catch {
+            std.Malformed { .. } => fail invalid(src),
+            std.os.Errno { code } => fail std.sys.IoError { path: dst.clone(), kind: .Other { code } },
+        }
+    }
+}
+
+// rmdir refuses unexpected contents, even when cleanup is interrupted.
+priv fn remove_empty(dir: str) needs { Darwin } fails { std.sys.IoError } {
+    provide { std.mem.Arena } {
+        try {
+            let _ = Darwin.empty_dir(std.ffi.CStr.from_str(dir)?)?
+        } catch {
+            std.Malformed { .. } => fail invalid(dir),
+            std.os.Errno { code } => fail std.sys.IoError { path: dir.clone(), kind: .Other { code } },
+        }
+    }
+}
+
+priv fn retirement_key(slot: str, dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.sys.Fs.stat("$slot/project")?
+    let packages = std.sys.Fs.stat(dir)?
+    if root.kind != .Dir || packages.kind != .Dir || packages.dev != root.dev ||
+        std.sys.Fs.stat(slot)?.dev != root.dev { fail invalid(dir) }
+    "packages-1-${root.inode}-${packages.inode}"
+}
+
+// An interrupted move is only ever reversed. If Git has removed the
+// checkout, the ordinary missing-worktree path preserves the whole slot.
+priv fn restore_packages(base: Repository, slot: str, name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let stage = "$slot/.retiring"
+    let root = "$slot/project"
+    if std.sys.Fs.stat(slot)?.kind != .Dir || std.sys.Fs.stat(stage)?.kind != .Dir ||
+        lifecycle_admin(base, root, slot_branch(slot, name)?)?.is_empty() { fail invalid(stage) }
+    let entries = std.sys.Fs.list(stage)?
+    if entries.len() == 1 && entries[0].kind == .Dir {
+        let saved = "$stage/${entries[0].name}"
+        if entries[0].name != retirement_key(slot, saved)? { fail invalid(stage) }
+        publish_entry(saved, "$root/node_modules")?
+    } else if !entries.is_empty() || std.sys.Fs.stat("$root/node_modules")?.kind != .Dir { fail invalid(stage) }
+    remove_empty(stage)?
+}
+
+// Each worker receives independent children relative to the same verified
+// directory descriptor. REMOVEFILE_RECURSIVE never opts into crossing mounts.
+priv fn discard_part(fd: i32, names: Vec<str>, start: u64, stride: u64) -> bool needs { Darwin } {
+    let pos = start
+    while pos < names.len() {
+        provide { std.mem.Arena } {
+            try {
+                let _ = Darwin.discard_at(fd, std.ffi.CStr.from_str(names[pos])?, .None, 1)?
+            } catch {
+                std.Malformed { .. } => return false,
+                std.os.Errno { .. } => return false,
+            }
+        }
+        pos += stride
+    }
+    true
+}
+
+priv fn discard_held(slot: str, saved: str, guard: std.os.Fd) needs { std.sys.Fs, std.tasks.Tasks, Darwin } fails { std.sys.IoError } {
+    if std.sys.Fs.stat(slot)?.kind != .Dir || std.sys.Fs.stat("$slot/.retiring")?.kind != .Dir { fail invalid(slot) }
+    let expected = std.sys.Fs.stat_fd(guard)?
+    let actual = std.sys.Fs.stat(saved)?
+    if actual.kind != .Dir || expected.inode != actual.inode || expected.dev != actual.dev { fail invalid(saved) }
+    let names = Vec.new<str>()
+    for entry in std.sys.Fs.list(saved)? {
+        if std.sys.Fs.stat("$saved/${entry.name}")?.dev != actual.dev { fail invalid(saved) }
+        names.push(entry.name.clone())
+    }
+    let workers: u64 = if names.len() >= 16 { 4 } else { 1 }
+    let fd = guard.borrow().raw_fd()
+    let results = std.tasks.run_workers(workers) { i =>
+        discard_part(fd, names, i, workers)
+    }
+    if results.len() != workers || results.contains(false) { fail invalid(saved) }
+    let end = std.sys.Fs.stat(saved)?
+    if end.kind != .Dir || end.inode != expected.inode || end.dev != expected.dev { fail invalid(saved) }
+    remove_empty(saved)?
+    remove_empty("$slot/.retiring")?
+}
+
+// dup clears close-on-exec on just the duplicate. Let Git keep this
+// workspace busy even if its parent dies before worktree removal returns.
+priv fn git_remove(base: Repository, slot: str, registration: std.os.Fd, lock: std.os.Fd, discard: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let root = "$slot/project"
+    let name = slot_name(slot)?
+    let branch = slot_branch(slot, name)?
+    let fd = Darwin.inherit_lock(lock.borrow().raw_fd()) catch {
+        std.os.Errno { code } => fail std.sys.IoError { path: root.clone(), kind: .Other { code } },
+    }
+    let inherited = std.os.from_raw(fd)
+    defer std.sys.Fs.close_quiet(move inherited)
+    // A monitor hook or daemon started by Git's internal status check
+    // could otherwise keep the duplicate open after Git exits.
+    let cmd = std.sys.command(base.program)
+    cmd.args = ["-C", base.root.clone(), "-c", "core.fsmonitor=false", "worktree", "remove", root.clone()]
+    cmd.timeout_ns = 180000000000
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status is .Code { code: 0 } { return }
+    // Git may encounter a sibling registration during enumeration.
+    // Drain siblings after a missing directory or failed commondir
+    // read, then repeat all checks before asking Git to remove again.
+    if vanished_registration(base.root, result.stderr) ||
+        (result.stderr.contains("failed to read") && result.stderr.contains("worktrees/") && result.stderr.contains("/commondir")) {
+        std.sys.Fs.lock(registration, .Unlock)?
+        std.sys.Fs.lock(registration, .Exclusive)?
+        if std.sys.Fs.stat(slot)?.kind != .Dir || std.sys.Fs.stat(root)?.kind != .Dir ||
+            present(slot, ".borrow")? || branch != slot_branch(slot, name)? ||
+            (present(slot, ".retiring")? && present(root, "node_modules")?) { fail invalid(slot) }
+        let _ = require_clean_workspace(base, slot, branch, discard)?
+        let _ = git_with(base.program, base.root, ["-c", "core.fsmonitor=false", "worktree", "remove", root.clone()])?
+        return
+    }
+    std.sys.Stdio.eprintln(result.stderr)
+    fail invalid(root)
+}
+
+priv fn retire_packages(base: Repository, slot: str, name: str, registration: std.os.Fd, lock: std.os.Fd) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, Darwin } fails { std.sys.IoError } {
+    let root = "$slot/project"
+    let dir = "$root/node_modules"
+    let stage = "$slot/.retiring"
+    let packages = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move packages)
+    let saved = "$stage/${retirement_key(slot, dir)?}"
+    std.sys.Fs.create_dir_mode(stage, 448)?
+    publish_entry(dir, saved) catch {
+        e => {
+            remove_empty(stage) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodwork: inspect $stage") }
+            fail e
+        },
+    }
+    // Keep the staged root intact until Git succeeds and the checkout
+    // disappears. Git handles any nested installations in the checkout.
+    git_remove(base, slot, registration, lock, true) catch {
+        e => {
+            restore_packages(base, slot, name) catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodwork: packages preserved at $stage. Inspect before using bw recover $name --idle")
+            }
+            fail e
+        },
+    }
+    if present(slot, "project")? { fail invalid("worktree still present, inspect $slot") }
+    // Package cleanup is private to this slot. Do not queue unrelated
+    // agents behind it once Git has finished updating the registration.
+    std.sys.Fs.lock(registration, .Unlock)?
+    discard_held(slot, saved, packages) catch {
+        std.sys.IoError { .. } => fail invalid("Git removed the worktree and kept its branch. Package cleanup incomplete, inspect $stage")
+    }
+}
+
+priv fn remove_workspace(base: Repository, slot: str, args: Vec<str>, lock: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, Darwin } fails { std.sys.IoError } {
+    let root = "$slot/project"
+    let name = args[1]
+    let branch = slot_branch(slot, name)?
+    let discard = args.contains("--discard-packages")
+    let reopen = if workspace_key(branch).is_empty() { "" } else { "Reopen with bw ready $name --branch $branch\n" }
+    if !args.contains("--confirm") {
+        let _ = require_clean_workspace(base, slot, branch, discard)?
+        let extra = if discard { " --discard-packages" } else { "" }
+        std.sys.Stdio.write_out("Would remove $root and its managed caches. Keep branch $branch. Stop workspace processes, then run bw remove $name$extra --confirm\n$reopen")?
+        return
+    }
+    // Another registration can take time. Check for private files and Git
+    // locks after that wait, before moving anything out of the checkout.
+    let store = home_for(base.root)
+    let registration = std.sys.Fs.open("$store/.git.registration.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move registration)
+    // Each removal already owns the exclusive workspace lock. Share
+    // the registration lock with unrelated retirements and the final
+    // add of a reserved branch. Branch selection stays exclusive.
+    std.sys.Fs.lock(registration, .Shared)?
+    if std.sys.Fs.stat(store)?.kind != .Dir || std.sys.Fs.stat(slot)?.kind != .Dir ||
+        present(slot, ".borrow")? || present(slot, ".retiring")? || branch != slot_branch(slot, name)? { fail invalid(slot) }
+    let detachable = require_clean_workspace(base, slot, branch, discard)?
+    if detachable && private_installation(package_state(slot)?) {
+        retire_packages(base, slot, name, registration, lock)?
+    } else {
+        git_remove(base, slot, registration, lock, discard)?
+    }
+    if std.sys.Fs.exists(root)? { fail invalid("worktree still present, inspect $root") }
+    retire_metadata(slot) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodwork: preserved metadata, inspect $slot") }
+    std.sys.Stdio.write_out("Removed $root. Kept branch $branch.\n$reopen")?
+}

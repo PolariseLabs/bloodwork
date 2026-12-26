@@ -1,0 +1,106 @@
+namespace bloodwork
+
+// Only self-contained local history is supported. Never copy hooks, remotes,
+// local config, prior worktrees or a pointer into another checkout.
+priv fn regular_tree(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(path)? {
+        let child = std.path.join(path, entry.name)
+        if entry.name.ends_with(".lock") { fail invalid(child) }
+        match entry.kind {
+            .Dir => regular_tree(child)?,
+            .File => {},
+            _ => fail invalid(child),
+        }
+    }
+}
+
+priv fn history(src: str, dst: str) needs { std.sys.Fs, Darwin } fails { std.sys.IoError } {
+    let db = "$src/.git"
+    if !std.sys.Fs.exists(db)? { return }
+    if std.sys.Fs.stat(db)?.kind != .Dir { fail invalid(db) }
+    for name in ["index.lock", "HEAD.lock", "packed-refs.lock", "commondir", "modules", "objects/info/alternates", "objects/info/http-alternates", "info/sparse-checkout", "reftable", "MERGE_HEAD", "rebase-apply", "rebase-merge"] {
+        if std.sys.Fs.exists("$db/$name")? { fail invalid("$db/$name") }
+    }
+    std.sys.Fs.create_dir_mode("$dst/.git", 448)?
+    for name in ["HEAD", "index", "packed-refs", "shallow"] {
+        let path = "$db/$name"
+        if (name == "packed-refs" || name == "shallow") && !std.sys.Fs.exists(path)? { continue }
+        if std.sys.Fs.stat(path)?.kind != .File { fail invalid(path) }
+        clone_entry(path, "$dst/.git/$name")?
+    }
+    for name in ["objects", "refs"] {
+        let path = "$db/$name"
+        if std.sys.Fs.stat(path)?.kind != .Dir { fail invalid(path) }
+        regular_tree(path)?
+        clone_entry(path, "$dst/.git/$name")?
+    }
+}
+
+// Publish the complete workspace in one rename. The immutable comparison
+// point includes local source edits made before this task started.
+priv fn materialize(src: str, store: str, name: str, include_history: bool) needs { std.sys.Fs, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let dst = "$store/$name"
+    let staging = "$store/.creating-$name"
+    if std.sys.Fs.exists(dst)? { fail invalid(dst) }
+    let creation = std.sys.Fs.open("$store/.$name.create.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move creation)
+    std.sys.Fs.lock(creation, .ExclusiveNonBlocking)?
+    preserve_setup(staging)?
+    std.sys.Fs.create_dir_mode(staging, 448)?
+    errdefer cleanup(staging)
+    let parent = std.path.parent(src) ?? src.clone()
+    let complete = parent.starts_with("$store/") && std.sys.Fs.exists("$parent/complete")?
+    let working = "$staging/project"
+    fork_tree(src, working)?
+    if include_history { history(src, working)? }
+    std.sys.Fs.create_dir_mode("$staging/origin", 448)?
+    populate(working, working, "$staging/origin", true)?
+    // A child of a focused session inherits the same remaining package set.
+    if parent.starts_with("$store/") && std.sys.Fs.exists("$parent/modules")? {
+        clone_entry("$parent/modules", "$staging/modules")?
+        if complete { clone_entry("$parent/complete", "$staging/complete")? }
+    }
+    if std.sys.Fs.exists(dst)? { fail invalid(dst) }
+    std.sys.Fs.rename(staging, dst)?
+}
+
+priv fn open_workspace(input: str, out: str, name: str, announce: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let src = std.sys.Fs.resolve(input)?
+    let store = std.sys.Fs.resolve(out)?
+    if !valid_name(name) || src == "/" || overlaps(src, store) || std.sys.Fs.stat(src)?.kind != .Dir { fail invalid(input) }
+    if !std.sys.Fs.exists("$store/format")? {
+        let parent = std.path.parent(store) ?? "/"
+        let guard = std.sys.Fs.open(parent, .Read)?
+        defer std.sys.Fs.close_quiet(move guard)
+        std.sys.Fs.lock(guard, .Exclusive)?
+        if !std.sys.Fs.exists(store)? {
+            std.sys.Fs.create_dir_mode(store, 448)?
+            std.sys.write_text("$store/source", src)?
+            std.sys.write_text("$store/format", "bloodwork-live-1")?
+        }
+    }
+    if std.sys.Fs.stat(store)?.kind != .Dir || std.sys.Fs.read("$store/source")? != std.bytes.of_str(src) { fail invalid(store) }
+    let format = std.sys.Fs.read("$store/format")?
+    if format == std.bytes.of_str("bloodwork-native-1") {
+        let verb = if announce { "open" } else { "claim" }
+        return native_dispatch(store, [verb, store.clone(), name.clone()], [], false)?
+    }
+    if format != std.bytes.of_str("bloodwork-live-1") { fail invalid(store) }
+    let slot = "$store/$name"
+    if !std.sys.Fs.exists(slot)? { quick_folder(src, store, name)? }
+    if std.sys.Fs.stat(slot)?.kind != .Dir || std.sys.Fs.stat("$slot/project")?.kind != .Dir || std.sys.Fs.stat("$slot/origin")?.kind != .Dir { fail invalid(slot) }
+    if announce { std.sys.Stdio.write_out("$slot/project\n")? }
+}
+
+// Called only with the corresponding creation/slot lock. Keep interrupted
+// setups intact for inspection, and never move an active mount.
+priv fn preserve_setup(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return }
+    let info = std.sys.Fs.stat(path)?
+    if info.kind != .Dir { fail invalid(path) }
+    let parent = std.path.parent(path) ?? "/"
+    let archive = "$parent/.interrupted-${info.inode}"
+    if info.dev != std.sys.Fs.stat(parent)?.dev || std.sys.Fs.exists(archive)? { fail invalid(path) }
+    std.sys.Fs.rename(path, archive)?
+    std.sys.Stdio.eprintln("bloodwork: preserved previous setup at $archive")
+}

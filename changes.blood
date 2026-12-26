@@ -1,0 +1,190 @@
+namespace bloodwork
+
+// The handoff contains ordinary before/after files. Generated trees, local
+// configuration and dependencies never become part of a source review.
+priv fn transient(input: str) -> bool {
+    let name = std.text.ascii_lower_str(input)
+    match name {
+        "node_modules" | "dist" | "coverage" | ".blood" => true,
+        _ => local_only(name) || name.ends_with(".tsbuildinfo"),
+    }
+}
+
+priv fn reject(path: str) -> std.sys.IoError {
+    std.sys.IoError { path: path.clone(), kind: .Invalid }
+}
+
+priv fn scan(root: str, dir: str, mut names: Set<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(std.path.join(root, dir))? {
+        if transient(entry.name) { continue }
+        let part = std.path.join(dir, entry.name)
+        match entry.kind {
+            .Dir => scan(root, part, mut names)?,
+            .File | .Symlink => { let _ = names.insert(move part) },
+            .Other => fail reject(part),
+        }
+    }
+}
+
+// Reject symlinked ancestors, including ones pointing to a missing path.
+priv fn present(root: str, part: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bits = part.split("/")
+    let current = root.clone()
+    for i in 0..bits.len() {
+        if bits[i].is_empty() || bits[i] == "." || bits[i] == ".." { fail reject(part) }
+        current = std.path.join(current, bits[i])
+        let st = std.sys.Fs.stat(current) catch {
+            std.sys.IoError { kind: .NotFound, .. } => return false,
+            e => fail e,
+        }
+        if i + 1 < bits.len() && st.kind != .Dir { fail reject(current) }
+    }
+    true
+}
+
+priv fn same(left: str, right: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let a = std.sys.Fs.stat(left)?
+    let b = std.sys.Fs.stat(right)?
+    if a.kind != b.kind || a.len != b.len || a.mode != b.mode { return false }
+    match a.kind {
+        .File => std.sys.Fs.read(left)? == std.sys.Fs.read(right)?,
+        .Symlink => std.sys.Fs.read_link(left)? == std.sys.Fs.read_link(right)?,
+        _ => false,
+    }
+}
+
+priv fn copy(source: str, target: str, part: str, replace: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src = std.path.join(source, part)
+    if std.sys.Fs.stat(src)?.kind != .File { fail reject(src) }
+    let dst = std.path.join(target, part)
+    let parent = std.path.parent(dst) ?? target.clone()
+    std.sys.Fs.make_dir_all(parent)?
+    let overwrite = if replace { std.sys.CopyOverwrite.Replace } else { std.sys.CopyOverwrite.FailIfExists }
+    let _ = std.sys.Fs.copy_file_with(src, dst, .{ overwrite })?
+}
+
+priv fn directory(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(path)?
+    if root == "/" || std.sys.Fs.stat(path)?.kind != .Dir { fail reject(path) }
+    root
+}
+
+priv fn overlaps(left: str, right: str) -> bool {
+    left == right || left.starts_with("$right/") || right.starts_with("$left/")
+}
+
+pub fn save_selected(original: str, edited: str, destination: str, selected: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = directory(original)?
+    let work = directory(edited)?
+    let out = std.sys.Fs.resolve(destination)?
+    if overlaps(base, work) || overlaps(out, base) || overlaps(out, work) { fail reject(out) }
+    let originals = Set.new<str>()
+    let edits = Set.new<str>()
+    if selected.is_empty() {
+        scan(base, "", mut originals)?
+        scan(work, "", mut edits)?
+    } else {
+        for part in selected {
+            for component in part.split("/") {
+                if transient(component) { fail reject(part) }
+            }
+            let had = present(base, part)?
+            let has = present(work, part)?
+            if !had && !has { fail reject(part) }
+            if had { let _ = originals.insert(part.clone()) }
+            if has { let _ = edits.insert(part.clone()) }
+        }
+    }
+    std.sys.Fs.create_dir_mode(out, 448)?
+    let before = "$out/before"
+    let after = "$out/after"
+    std.sys.Fs.create_dir_mode(before, 448)?
+    std.sys.Fs.create_dir_mode(after, 448)?
+    for part in originals.items_view() {
+        let has = edits.contains(part)
+        if has && same("$base/$part", "$work/$part")? { continue }
+        copy(base, before, part, false)?
+        if has { copy(work, after, part, false)? }
+    }
+    for part in edits.items_view() {
+        if !originals.contains(part) { copy(work, after, part, false)? }
+    }
+    // An interrupted export is never accepted as a completed bundle.
+    std.sys.write_text("$out/format", "bloodwork-changes-1")?
+}
+
+// Only try textual three-way merging for bounded, valid UTF-8 files with
+// unchanged permissions. A conflict or failed diff3 never reaches the target.
+priv fn merge_text(current: str, base: str, incoming: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let mode = std.sys.Fs.stat(base)?.mode
+    for path in [current.clone(), base.clone(), incoming.clone()] {
+        let entry = std.sys.Fs.stat(path)?
+        if entry.kind != .File || entry.mode != mode || entry.len > 4194304 { fail reject(path) }
+        let text = std.sys.Fs.read_text(path) catch {
+            std.Malformed { .. } => fail reject(path),
+            e => fail e,
+        }
+        if text.contains("\x00") || !text.ends_with("\n") { fail reject(path) }
+    }
+    let cmd = std.sys.command("/usr/bin/diff3")
+    cmd.args = ["-m", current.clone(), base.clone(), incoming.clone()]
+    cmd.timeout_ns = 15000000000
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 0 }) || !result.stderr.is_empty() { fail reject(current) }
+    result.stdout
+}
+
+@derive(Copy)
+pub struct ReplayOptions {
+    apply: bool = false,
+    merge: bool = false,
+}
+
+pub fn replay(bundle: str, destination: str, options: ReplayOptions) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let out = directory(bundle)?
+    let target = directory(destination)?
+    if overlaps(out, target) { fail reject(target) }
+    if std.sys.Fs.read("$out/format")? != std.bytes.of_str("bloodwork-changes-1") { fail reject(out) }
+    let before = directory("$out/before")?
+    let after = directory("$out/after")?
+    let files = Set.new<str>()
+    scan(before, "", mut files)?
+    scan(after, "", mut files)?
+    let merged = Map.new<str, str>()
+    // Check the entire set before the first write. Concurrent edits still
+    // require an idle destination, since publication is atomic per file.
+    for part in files.items_view() {
+        let had = present(before, part)?
+        let has = present(after, part)?
+        let exists = present(target, part)?
+        if has && std.sys.Fs.stat("$after/$part")?.kind != .File { fail reject(part) }
+        if had && std.sys.Fs.stat("$before/$part")?.kind != .File { fail reject(part) }
+        if had != exists || (had && !same("$before/$part", "$target/$part")?) {
+            if options.merge && had && has && exists {
+                let text = merge_text("$target/$part", "$before/$part", "$after/$part") catch {
+                    e => { std.sys.Stdio.eprintln("conflict: $part"); fail e },
+                }
+                merged.insert(part.clone(), move text)
+                std.sys.Stdio.write_out("merge $part\n")?
+                continue
+            }
+            std.sys.Stdio.eprintln("conflict: $part")
+            fail reject(part)
+        }
+        let action = if !had { "add" } else if has { "modify" } else { "delete" }
+        std.sys.Stdio.write_out("$action $part\n")?
+    }
+    if !options.apply { return }
+    for part in files.items_view() {
+        match merged.get_view(part) {
+            .Some(text) => std.sys.write_text("$target/$part", text)?,
+            .None => {
+                if present(after, part)? {
+                    copy(after, target, part, present(before, part)?)?
+                } else {
+                    std.sys.Fs.remove("$target/$part")?
+                }
+            },
+        }
+    }
+}

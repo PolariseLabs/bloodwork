@@ -1,0 +1,113 @@
+namespace bloodwork
+
+// Optional full-install path. One disk image belongs to one immutable
+// commit. Never refresh or detach a volume belonging to another agent.
+priv fn freeze(repo: str, store: str) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open("$store/.freeze.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let head = git(repo, ["rev-parse", "HEAD"])?
+    let target = "$store/.image-${head.trim()}"
+    if std.sys.Fs.exists(target)? { fail invalid(target) }
+    let staging = "$store/.freezing"
+    let input = "$store/.copying"
+    if std.sys.Fs.exists(staging)? {
+        if std.sys.Fs.exists("$staging/fs")? && mounted(staging)? { fail invalid("mounted setup, inspect $staging") }
+        preserve_setup(staging)?
+    }
+    preserve_setup(input)?
+    std.sys.Fs.create_dir_mode(input, 448)?
+    defer cleanup(input)
+    clean_git(repo)?
+    stage_source("git", repo, input)?
+    pin_nested(input, "$input/files")?
+    std.sys.Fs.rename("$input/files", "$input/project")?
+    hydrate(repo, input, [], .None, false)?
+    if git(repo, ["rev-parse", "HEAD"])? != head { fail invalid(repo) }
+    create_slot(staging)?
+    run("/usr/bin/hdiutil", ["create", "-size", "32g", "-type", "SPARSE", "-fs", "APFS", "-volname", "Bloodwork", "-nospotlight", "$staging/volume.sparseimage"])?
+    attach(staging)?
+    try {
+        std.sys.write_text("$staging/fs/.metadata_never_index", "")?
+        run("/bin/cp", ["-RX", "$input/project", "$staging/fs/files"])?
+    } catch {
+        e => { pause(staging)?; fail e },
+    }
+    pause(staging)?
+    std.sys.Fs.rename(staging, target)?
+    std.sys.Stdio.write_out("Frozen installed snapshot for ${head.trim()}\n")?
+}
+
+priv fn launch_image(repo: str, slot: str, args: Vec<str>, head: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let name = args[1]
+    let source = "${home_for(repo)}/.image-$head"
+    if std.sys.Fs.stat(source)?.kind != .Dir || mounted(source)? { fail invalid(source) }
+    // Reject known conflicts before copying or attaching the volume.
+    // Registration repeats this check under its exclusive lock.
+    scope {
+        let guard = std.sys.Fs.open("${home_for(repo)}/.git.registration.lock", .ReadWriteCreateNoFollow)?
+        defer std.sys.Fs.close_quiet(move guard)
+        std.sys.Fs.lock(guard, .Exclusive)?
+        guard_branch("git", repo, name, false)?
+    }
+    create_slot(slot)?
+    std.sys.write_text("$slot/starting", head)?
+    clone_entry("$source/volume.sparseimage", "$slot/volume.sparseimage")?
+    attach(slot)?
+    let root = "$slot/fs/project"
+    try {
+        // Git's worktree lock prevents pruning a sleeping folder.
+        let _ = worktree_git("git", repo, name, ["worktree", "add", "--quiet", "--no-checkout", "--lock", "--reason", "Bloodwork sleeping volume", "-b", name.clone(), root.clone(), head.clone()])?
+        let base = Repository { root: repo.clone(), program: "git", head: head.clone() }
+        verify_revision(base, root, name, head)?
+        let admin = registered_admin(repo, root)?
+        initial_index(base, root, admin, head)?
+        for entry in std.sys.Fs.list("$slot/fs/files")? {
+            publish_entry("$slot/fs/files/${entry.name}", "$root/${entry.name}")?
+        }
+        notify_checkout("git", root, head)?
+        verify_revision(base, root, name, head)?
+        publish_entry("$slot/starting", "$slot/base")?
+    } catch {
+        e => { pause(slot)?; fail e },
+    }
+}
+
+priv fn image_task(repo: str, slot: str, args: Vec<str>, fresh: bool) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+    let verb = args[0]
+    if verb == "sleep" {
+        if mounted(slot)? { pause(slot)? }
+        return 0
+    }
+    if verb == "usage" {
+        let bytes = private_bytes("$slot/volume.sparseimage")?
+        std.sys.Stdio.write_out("private image bytes\t$bytes\n")?
+        return 0
+    }
+    if verb == "path" {
+        if !mounted(slot)? { fail invalid("workspace asleep, use bw wake") }
+        check_branch(repo, "$slot/fs/project", args[1])?
+        std.sys.Stdio.write_out("$slot/fs/project\n")?
+        return 0
+    }
+    if verb != "run" && verb != "review" && verb != "merge" && verb != "new" && verb != "ready" && verb != "wake" {
+        fail invalid("unsupported operation on a frozen workspace")
+    }
+    let asleep = !mounted(slot)?
+    if asleep { attach(slot)? }
+    let temporary = (fresh || asleep) && (verb == "run" || verb == "review" || verb == "merge")
+    let root = "$slot/fs/project"
+    let result = try {
+        check_branch(repo, root, args[1])?
+        match verb {
+            "run" => execute_in(repo, "$slot/fs", expanded_args(repo, home_for(repo), args), .None, false)?,
+            "review" | "merge" => integrate(verb, repo, root, std.sys.Fs.read("$slot/base")?)?,
+            "new" | "ready" | "wake" => { std.sys.Stdio.write_out("$root\n")?; 0u8 },
+            _ => fail invalid(verb),
+        }
+    } catch {
+        e => { if temporary || asleep { pause(slot)? }; fail e },
+    }
+    if temporary { pause(slot)? }
+    result
+}

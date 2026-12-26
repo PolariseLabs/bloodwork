@@ -1,0 +1,89 @@
+Bloodwork 0.8.1-rc.41 | macOS APFS | use trusted, idle directories
+  From a trusted Git checkout on APFS, create a worktree and print its directory.
+  bw ready NAME    Tracked files and private writable copies of installed packages.
+  bw new NAME      Tracked files only. Use ready later for installed packages.
+  Git workspace names allow ASCII letters, numbers, / . - and _ up to 80 characters.
+  For example, bw ready feature/ABC-123 creates that branch and prints the path.
+  Both accept --from REV to start a branch or --branch EXISTING to use a local branch.
+  Example    cd "$(bw ready task)"    Then use your usual editor, Git and build tools.
+  Use your usual package manager. Selective Bun test loading requires Bun.
+  bw path NAME    Print an existing workspace path without creating one.
+  bw status [--json]    List managed workspaces, branch, state, packages and path.
+  Inside a non-frozen worktree use status, list, path, review, usage or ready for that worktree.
+  bw remove NAME    Preview removal of a clean worktree while keeping its branch.
+  Stop processes and return to the original repo before adding --confirm.
+  Ignored files block removal. --discard-packages permits deleting recorded ignored node_modules.
+  bw recover NAME --idle    Stop workspace processes first. Recover a checkout, interrupted removal or view.
+  Recovery leaves Git hooks alone. Inspect hook failures before resuming work.
+  bw list | review NAME | usage NAME | merge NAME | stack NAME CHILD
+  Merge is fast-forward only. Branches and Git configuration are shared.
+
+Optional dependency views for trusted foreground commands
+  bw view NAME -- CMD    Use installed packages read-only for one command.
+  Inspect preserved .interrupted-* directories before manual cleanup.
+  A frozen installation is pinned to its commit. Reinstall privately after dependency changes.
+  Builds can link flat, locked installs read-only. Use --tree for tools needing local paths.
+  bw view NAME --tree -- CMD    Require a cloned install for tools that need real paths.
+  bw view NAME --warm -- CMD    Keep rebuild caches and enable a private Node compile cache.
+  bw batch NAME [--tree] [--warm] -- CMD ::: CMD    Share one view across foreground commands.
+  Separate argument lists with a literal :::. Stop on failure. Keep the source install idle throughout.
+  bw cool NAME    Preview this agent's Node, Turbo and Turbopack caches. Add --discard-caches to clear.
+  After an interruption, recover before editing. A live link may still point at the source.
+  Use run or ready for dependency changes. Use view on fresh, idle workspaces.
+  Views require sandbox-exec, a stable install and trusted foreground commands.
+  Virtual stores (.bun, .pnpm) also borrow a full tree. Reuse scans package metadata.
+  Run, view and batch are noninteractive with a one-hour timeout per command.
+  new opens tracked files. ready also loads installed dependencies.
+  bw run NAME -- CMD    Use private packages with optional selective loading for Bun tests.
+  bw freeze     Optional full APFS snapshot of this commit and its install.
+  Costs one disk image. Future new/run at this commit use the frozen install.
+  bw sleep NAME | wake NAME    Frozen workspaces only. Do not force detach.
+  run automatically sleeps a frozen workspace it opened on your behalf.
+  New worktrees start from a commit and leave local edits behind. Stack needs commits.
+  Git hooks and config are shared. Use trusted repos. This is not a sandbox.
+  Legacy snapshots (separate history) use explicit SOURCE and STORE.
+  open SOURCE STORE NAME              Open source and private Git immediately
+  run SOURCE STORE NAME -- CMD ...    Open, supply dependencies and execute
+  ready SOURCE STORE NAME             Make all installed packages available
+  Use Bun for dependency discovery. Explicit bun test files load their
+  static imports on demand. Use ready for dynamic imports or direct tools.
+  New .next/cache/turbopack and .turbo/cache created by run build are
+  reclaimed on command exit. Existing caches and app outputs stay.
+  After lock changes use run ... -- bun install, npm ci, npm install,
+  pnpm install or yarn install. Keep one package manager per project.
+  Keep SOURCE available and its installation stable until ready.
+  open and reserve snapshot local Git history, refs and index when present.
+  No local config, hooks, remote setup or shared refs. Use trusted inputs.
+  Linked worktrees, submodules and sparse checkouts are unsupported.
+  open uses an existing reservation from SOURCE if provided. Each reserved
+  folder reflects the source at reserve time. list, stack and export work on both.
+  reserve SOURCE NEW_STORE COUNT      Pre-clone ordinary folders on this volume
+  usage STORE NAME                    Count logical and private file bytes
+  Excludes directories, links and the origin snapshot. APFS only.
+  cool STORE NAME                     Preview native rebuild caches in bytes
+  Append --discard-caches to delete only .next/cache/turbopack and
+  .turbo/cache inside an idle native project. The next build may be slower.
+  refill STORE EXTRA_COUNT            Grow from an unused native directory
+  Native stores support start, list, stack (idle parent) and export.
+  Image stores additionally support pause, resume, check and drop.
+  prepare SOURCE NEW_STORE            Seed once with installed dependencies
+  prepare-image SOURCE NEW_STORE      Use a single sparse image
+  start STORE NAME                    Print a new isolated project path
+  pause STORE NAME                    Unmount while retaining all edits
+  resume STORE NAME                   Remount and print the path
+  stack STORE NAME NEW_NAME           Fork an idle folder or paused image
+  check STORE PAUSED_NAME -- CMD ...  Run in a disposable copy (1h timeout)
+  export STORE ACTIVE_NAME NEW_BUNDLE Save changes since start or stack
+  list STORE                          Show sessions and available capacity
+  drop STORE PAUSED_NAME --discard    Permanently delete this session and edits
+  fork SOURCE NEW_DIRECTORY           Direct clone on the same APFS volume
+  save BASE EDITED NEW_BUNDLE         Compare against the original snapshot
+  Append relative file paths to save or export to select only those files.
+  plan BUNDLE TARGET                  Check for conflicts without writing
+  apply BUNDLE TARGET                 Preflight, then apply to an idle target
+  Append --merge to plan or apply for disjoint edits in UTF-8 text files.
+Explicit-store session names use a-z, 0-9, - and _. Images and fork omit Git. .env*,
+.npmrc, .netrc, .next, .turbo and .vercel are skipped. Other ignored files
+can be included. Bundles also omit node_modules, dist, coverage, .blood
+and *.tsbuildinfo. Only regular file changes are supported. Review plans
+before applying. Check inherits your environment and is not a sandbox.
