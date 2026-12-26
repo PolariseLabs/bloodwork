@@ -541,29 +541,35 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         }
     }
     if args.len() == 1 && args[0] == "--version" {
-        line("bloodwork 0.8.1-rc.41")
+        line("bloodwork 0.8.1-rc.44")
         return 0
     }
-    if args.len() == 0 || args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-        line("Bloodwork 0.8.1-rc.41 | macOS APFS | use trusted, idle directories")
-        line("  From a trusted Git checkout on APFS, create a worktree and print its directory.")
-        line("  bw ready NAME    Tracked files and private writable copies of installed packages.")
-        line("  bw new NAME      Tracked files only. Use ready later for installed packages.")
-        line("  Git workspace names allow ASCII letters, numbers, / . - and _ up to 80 characters.")
-        line("  For example, bw ready feature/ABC-123 creates that branch and prints the path.")
-        line("  Both accept --from REV to start a branch or --branch EXISTING to use a local branch.")
-        line("  Example    cd \"$(bw ready task)\"    Then use your usual editor, Git and build tools.")
-        line("  Use your usual package manager. Selective Bun test loading requires Bun.")
-        line("  bw path NAME    Print an existing workspace path without creating one.")
-        line("  bw status [--json]    List managed workspaces, branch, state, packages and path.")
-        line("  Inside a non-frozen worktree use status, list, path, review, usage or ready for that worktree.")
-        line("  bw remove NAME    Preview removal of a clean worktree while keeping its branch.")
-        line("  Stop processes and return to the original repo before adding --confirm.")
-        line("  Ignored files block removal. --discard-packages permits deleting recorded ignored node_modules.")
-        line("  bw recover NAME --idle    Stop workspace processes first. Recover a checkout, interrupted removal or view.")
-        line("  Recovery leaves Git hooks alone. Inspect hook failures before resuming work.")
-        line("  bw list | review NAME | usage NAME | merge NAME | stack NAME CHILD")
-        line("  Merge is fast-forward only. Branches and Git configuration are shared.")
+    let full = args.len() == 1 && args[0] == "--help-all"
+    if full || args.len() == 0 || args.len() == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+        line("Bloodwork 0.8.1-rc.44 | Apple silicon | APFS")
+        line("  Run from a trusted Git checkout. Keep the source and its packages idle during setup.")
+        line("")
+        line("  bw add NAME         Open a worktree with private copies of installed packages.")
+        line("  bw list             List all Git worktrees.")
+        line("  bw pulse [--json]    Show managed worktrees, branches, package state and paths.")
+        line("  bw path NAME        Print the directory of an existing worktree.")
+        line("  bw remove NAME      Preview removal and keep the branch.")
+        line("")
+        line("  Example    workspace=$(bw add feature/search) && cd \"$$workspace\"")
+        line("  For a fresh agent task, use bw add NAME --create-only to refuse an existing worktree.")
+        line("  For add or new, use --from REV to start there or --branch EXISTING to reuse a branch.")
+        line("  For private packages, review them and preview with --discard-packages.")
+        line("  Stop processes before adding --confirm. This deletes the worktree, keeping the branch.")
+        line("  Git hooks and configuration are shared. Local source edits stay behind.")
+        line("")
+        line("  bw new NAME         Open tracked files only. Use add later to load packages.")
+        line("  bw recover NAME --idle    Recover an interrupted operation after stopping all processes.")
+        line("  See bw --help-all for more commands. Existing ready and status commands still work.")
+        if !full { return 0 }
+        line("")
+        line("  bw review NAME | usage NAME | merge NAME | stack NAME CHILD")
+        line("  Merge is fast-forward only. Use ASCII names up to 80 characters.")
+        line("  bw ready NAME is equivalent to add. bw status is equivalent to pulse.")
         line("")
         line("Optional dependency views for trusted foreground commands")
         line("  bw view NAME -- CMD    Use installed packages read-only for one command.")
@@ -636,9 +642,44 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         line("before applying. Check inherits your environment and is not a sandbox.")
         return 0
     }
+    // Strip only the explicit option on the worktree commands. In particular,
+    // never interpret arguments to a foreground command as our own options.
+    let create_only = (args[0] == "add" || args[0] == "new") && args.len() >= 3 && args[2] == "--create-only"
+    if create_only {
+        if args.len() == 3 {
+            args = [args[0].clone(), args[1].clone()]
+        } else if args.len() == 5 && (args[3] == "--from" || args[3] == "--branch") {
+            args = [args[0].clone(), args[1].clone(), args[3].clone(), args[4].clone()]
+        } else {
+            std.sys.Stdio.eprintln("use bw ${args[0]} NAME --create-only [--from REV | --branch EXISTING]")
+            return 2
+        }
+    }
+    // Reject malformed shorthand before dispatch. In particular, a four-argument
+    // add must never fall through to the legacy ready SOURCE STORE NAME form.
+    if args[0] == "add" {
+        if args.len() != 2 && !(args.len() == 4 && (args[2] == "--from" || args[2] == "--branch")) ||
+            args.len() == 2 && (args[1] == "--help" || args[1] == "-h") {
+            if args.len() == 2 {
+                line("bw add NAME [--create-only] [--from REV | --branch EXISTING]")
+                line("Create or reopen a worktree and print its path. Use --create-only to refuse an existing name.")
+                return 0
+            }
+            std.sys.Stdio.eprintln("use bw add NAME [--create-only] [--from REV | --branch EXISTING]")
+            return 2
+        }
+        args[0] = "ready"
+    } else if args[0] == "pulse" {
+        if args.len() > 1 && (args.len() != 2 || args[1] != "--json") {
+            line("bw pulse [--json]")
+            if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") { return 0 }
+            return 1
+        }
+        args[0] = "status"
+    }
     if shortcut(args) {
         if !env_safe() { std.sys.Stdio.eprintln("bw: clear Git path overrides first"); return 1 }
-        provide { Darwin, std.tasks.PoolTasks, std.os.Libc } { return project_command(args) }
+        provide { Darwin, std.tasks.PoolTasks, std.os.Libc } { return project_command(args, create_only) }
     }
     let managing = (args.len() >= 6 && args[0] == "run" && args[4] == "--") || (args.len() == 4 && args[0] == "ready")
     let checking = args.len() >= 5 && args[0] == "check" && args[3] == "--"

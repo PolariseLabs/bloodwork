@@ -12,6 +12,56 @@ def status(f):
     return {x['name']:x for x in json.loads(f.bw('status','--json').stdout)}
 
 
+def agent_claims(f):
+    import subprocess
+    from threading import Barrier
+    from pressure_test import CLI
+    # All agents observe the same empty status before racing for one name.
+    gate = Barrier(8, timeout=20)
+    name = 'feature/search'
+    def claim(i):
+        assert json.loads(f.bw('pulse', '--json').stdout) == []
+        gate.wait()
+        p = subprocess.run([CLI, 'add', name, '--create-only'], cwd=f.repo,
+                           env=f.env, capture_output=True, timeout=40, text=True)
+        if p.returncode:
+            assert p.returncode == 1 and not p.stdout and ('busy' in p.stderr or 'already in use' in p.stderr)
+            return None
+        path = Path(p.stdout.strip())
+        assert path.is_dir() and path.is_relative_to(f.store)
+        (path / 'node_modules/dep0/index.js').write_text(str(i))
+        return (path, i)
+    with ThreadPoolExecutor(8) as pool:
+        winners = [v for v in pool.map(claim, range(8)) if v is not None]
+    assert len(winners) == 1
+    root, writer = winners[0]
+    (root / 'note').write_text('private')
+    f.call('git', 'add', 'note', cwd=root)
+    for verb in ['add', 'new']:
+        for flags in [[], ['--from','HEAD'], ['--branch',name]]:
+            denied = f.bw(verb,name,'--create-only',*flags,ok=False)
+            assert not denied.stdout and 'already in use' in denied.stderr
+    assert Path(f.bw('add',name).stdout.strip()) == root
+    assert f.call('git','show',':note',cwd=root).stdout == 'private'
+    assert (root/'node_modules/dep0/index.js').read_text() == str(writer)
+    assert (f.repo/'node_modules/dep0/index.js').read_text() == 'export default 1'
+    # A missing checkout with preserved state also belongs to somebody.
+    partial = f.store/'pending'
+    partial.mkdir()
+    (partial/'starting').write_text('private')
+    assert 'already in use' in f.bw('add','pending','--create-only',ok=False).stderr
+    assert (partial/'starting').read_text() == 'private'
+    for invalid in [['--from'], ['--branch'], ['--create-only'], ['--bad','HEAD']]:
+        assert not f.bw('add','invalid','--create-only',*invalid,ok=False).stdout
+    assert not (f.store/'invalid').exists()
+    f.call('git','branch','other')
+    plain = Path(f.bw('new','from-tip','--create-only','--from','HEAD').stdout.strip())
+    assert plain.is_dir() and not (plain/'node_modules').exists()
+    assert Path(f.bw('add','from-tip').stdout.strip()) == plain
+    selected = Path(f.bw('add','existing','--create-only','--branch','other').stdout.strip())
+    assert f.call('git','branch','--show-current',cwd=selected).stdout.strip() == 'other'
+
+
 def scoped_names(f):
     name='feature/ABC-123'
     child='release/V1.2'
@@ -1499,6 +1549,43 @@ def changed_branch(f):
     assert row['state']=='dirty' and row['branch']=='desk'
 
 
+def decomposed_registration(f):
+    # APFS preserves a decomposed name. Git may compose its worktree
+    # argument but still use the original spelling of the common directory.
+    for parent, leaf in [('normal', 'Cafe\u0301'), ('Cafe\u0301', 'normal')]:
+        lab=f.lab/parent
+        lab.mkdir()
+        demo=Fixture(lab)
+        demo.repo=demo.repo.rename(lab/leaf)
+        demo.store=lab/f'.{leaf}.bloodwork'
+        demo.call('git','config','core.precomposeUnicode','true')
+        for relative in (False,True):
+            demo.call('git','config','worktree.useRelativePaths',str(relative).lower())
+            name='relative' if relative else 'absolute'
+            root=Path(demo.bw('ready',name).stdout.rstrip('\n'))
+            assert root==demo.store/name/'project'
+            assert demo.bw('path',name,cwd=root).stdout.rstrip('\n')==str(root)
+            assert status(demo)[name]['state']=='clean'
+            pkg=root/'node_modules/dep0/index.js'
+            pkg.write_text('mine')
+            assert (demo.repo/'node_modules/dep0/index.js').read_text()=='export default 1'
+            admin=Path(demo.call('git','rev-parse','--absolute-git-dir',cwd=root).stdout.rstrip('\n'))
+            link=admin/'gitdir'
+            saved=link.read_bytes()
+            # Even an alias of the correct directory is not Git's backlink.
+            (root.parent/'alias').symlink_to(root)
+            assert b'/project/.git' in saved
+            link.write_bytes(saved.replace(b'/project/.git',b'/alias/.git'))
+            assert status(demo)[name]['state']=='inspect'
+            demo.bw('remove',name,'--discard-packages','--confirm',ok=False)
+            assert pkg.read_text()=='mine'
+            link.write_bytes(saved)
+            (root.parent/'alias').unlink()
+            demo.bw('remove',name,'--discard-packages','--confirm')
+            assert not root.exists()
+            demo.call('git','rev-parse','--verify','refs/heads/'+name)
+
+
 def relative_registration(f):
     f.call('git','config','worktree.useRelativePaths','true')
     f.call('git','branch','(detached)')
@@ -2895,7 +2982,7 @@ def removal_guards(f):
     script.chmod(0o644)
     f.bw('remove','desk','--confirm')
     alias='feature/Again'
-    command='bw ready '+alias+' --branch desk'
+    command='bw add '+alias+' --branch desk'
     for _ in range(2):
         opened=Path(f.bw(*command.split()[1:]).stdout.strip())
         assert f.call('git','branch','--show-current',cwd=opened).stdout.strip()=='desk'
@@ -4454,9 +4541,9 @@ def parallel_ready(f):
 
 if __name__=='__main__':
     if not __debug__:raise SystemExit('Enable Python assertions')
-    for case in [registration_extras,historical_stack,registration_edits,scoped_layout,adjacent_scopes,filtered_checkout,repeated_merge,preserved_merge,checkout_settings,preserved_times,checkout_guard,frozen_guard,omitted_registration,queued_registration,pending_registration,broken_registration,pending_pick,hidden_submodule,status_head,hidden_status,operation_status,status_drift,path_readers,list_failure,combined_lookup,selected_unborn,identical_recovery,replaced_objects,shallow_review,relative_include,identical_history,replacement_tree,ancestry_failure,transfer_checks,relative_global,relative_start,parallel_reopen,packed_drift,retry_occupied,parallel_branches,vanished_worktree,vanished_parent,service_cleanup,service_locks,ancestor_locks,fresh_directory_links,mixed_installations,nested_installation,many_installations,registration_retry,last_registration,parallel_removal,compile_link,cache_tracking,cache_case,cache_repositories,automatic_cache,removal_guards,first_install_cleanup,cache_replacements,cache_unborn,cache_aliases,directory_links,deep_packages,wide_packages,merge_collisions,merge_settings,merge_strategies,merge_repeat,merge_concurrent,index_hook,new_registration,mixed_virtual,virtual_layout,virtual_view,nested_view,workspace_layout,workspace_view,reftable_interrupt,unborn_refs,reftable_names,snapshot_advice,branch_case,branch_prefix_race,lock_advice,scoped_names,slot_aliases,dirty_attribute_removal,dirty_selection,dirty_checkout,dirty_interrupt,dirty_rename,dirty_drift,dirty_hooks,dirty_fallback,local_install,filtered_links,prior_install,ready_without_bun,relocated_links,relocation_chain,filtered_scopes,partitioned_packages,remove_queued,removal_rollback,removal_interrupt,removal_orphan,removal_monitor,removal_swap,removal_links,publication_progress,
+    for case in [agent_claims,registration_extras,historical_stack,registration_edits,scoped_layout,adjacent_scopes,filtered_checkout,repeated_merge,preserved_merge,checkout_settings,preserved_times,checkout_guard,frozen_guard,omitted_registration,queued_registration,pending_registration,broken_registration,pending_pick,hidden_submodule,status_head,hidden_status,operation_status,status_drift,path_readers,list_failure,combined_lookup,selected_unborn,identical_recovery,replaced_objects,shallow_review,relative_include,identical_history,replacement_tree,ancestry_failure,transfer_checks,relative_global,relative_start,parallel_reopen,packed_drift,retry_occupied,parallel_branches,vanished_worktree,vanished_parent,service_cleanup,service_locks,ancestor_locks,fresh_directory_links,mixed_installations,nested_installation,many_installations,registration_retry,last_registration,parallel_removal,compile_link,cache_tracking,cache_case,cache_repositories,automatic_cache,removal_guards,first_install_cleanup,cache_replacements,cache_unborn,cache_aliases,directory_links,deep_packages,wide_packages,merge_collisions,merge_settings,merge_strategies,merge_repeat,merge_concurrent,index_hook,new_registration,mixed_virtual,virtual_layout,virtual_view,nested_view,workspace_layout,workspace_view,reftable_interrupt,unborn_refs,reftable_names,snapshot_advice,branch_case,branch_prefix_race,lock_advice,scoped_names,slot_aliases,dirty_attribute_removal,dirty_selection,dirty_checkout,dirty_interrupt,dirty_rename,dirty_drift,dirty_hooks,dirty_fallback,local_install,filtered_links,prior_install,ready_without_bun,relocated_links,relocation_chain,filtered_scopes,partitioned_packages,remove_queued,removal_rollback,removal_interrupt,removal_orphan,removal_monitor,removal_swap,removal_links,publication_progress,
                  registration_races,stalled_scan,delayed_ready,waiting_changes,publication_handoff,delayed_publication,native_configuration,parallel_ready,
-                 inside_checkout,changed_branch,relative_registration,private_root_changes,nested_packages,
+                 inside_checkout,changed_branch,relative_registration,decomposed_registration,private_root_changes,nested_packages,
                  selection,preservation,active,existing_feature,native_ready,interrupted_checkout,writable_packages,
                  matching_tip,checkout_drift,divergent_branch,hook_invalidation,hook_environment,transfer_recovery,
                  converted_checkout,ordinary_tools]:

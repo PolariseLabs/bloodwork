@@ -255,7 +255,7 @@ priv fn plain_changes(base: Repository, paths: Vec<str>, stage: str) -> bool nee
 
 // Verify both ends of the registration and its pinned branch.
 // Ask Git to resolve symbolic refs and nonstandard layouts.
-priv fn pinned_branch(base: Repository, root: str, branch: str, tip: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn pinned_branch(base: Repository, root: str, branch: str, tip: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let db = "${base.root}/.git"
     !worktree_admin(base.root, root, branch)?.is_empty() && matches_tip(db, branch, tip)?
 }
@@ -1038,7 +1038,7 @@ priv fn remove_workspace(base: Repository, slot: str, args: Vec<str>, lock: std.
     let name = args[1]
     let branch = slot_branch(slot, name)?
     let discard = args.contains("--discard-packages")
-    let reopen = if workspace_key(branch).is_empty() { "" } else { "Reopen with bw ready $name --branch $branch\n" }
+    let reopen = if workspace_key(branch).is_empty() { "" } else { "Reopen with bw add $name --branch $branch\n" }
     if !args.contains("--confirm") {
         let _ = require_clean_workspace(base, slot, branch, discard)?
         let extra = if discard { " --discard-packages" } else { "" }

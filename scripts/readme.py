@@ -32,6 +32,38 @@ Each agent gets a directory, a Git branch and its own staging area. APFS clones
 share file data until it changes. Use your editor, package manager and build
 tools directly in the new directory.
 
+## Install a local preview with npm
+
+With the tested tarball in the current directory, run
+
+```sh
+npm install -g ./bloodwork-{version}-macos-arm64.tgz
+bw --version
+```
+
+The package provides native `bw` and `bloodwork` commands without install scripts
+or runtime dependencies on Node. If either command is taken, use a separate
+prefix and call the CLI by its full path.
+
+```sh
+npm install -g --prefix "$HOME/.bloodwork-cli" ./bloodwork-{version}-macos-arm64.tgz
+"$HOME/.bloodwork-cli/bin/bloodwork" --version
+```
+
+## Set up an agent
+
+After a global npm install, choose `codex`, `claude` or `both`. For a separate
+prefix, pass the same `--prefix` argument to `npm root -g`.
+
+```sh
+node "$(npm root -g)/@polariselabs/bloodwork/agents/setup.mjs" both
+```
+
+Start a fresh session to load the personal skill. Append `--default` to prefer
+Bloodwork when the agent chooses how to create a worktree. Use
+`--reset-default` to remove that preference and keep the skill. Host-managed
+worktrees and project instructions still apply.
+
 ## Build from source
 
 Use Blood 0.0.22 and the Xcode command line tools. Run these commands at the
@@ -62,11 +94,16 @@ start a branch from the current commit. Keep the original checkout and its
 packages idle during setup. Uncommitted source changes stay behind.
 
 ```sh
-workspace=$(bw ready feature/search) && cd "$workspace"
+workspace=$(bw add feature/search) && cd "$workspace"
 git status
 ```
 
-Use `bw new` for tracked files only. Both commands accept `--from REV` or
+For concurrent agents use `bw add NAME --create-only` with a distinct name per
+task. It refuses an occupied name under the creation lock. A normal `bw add`
+can still reopen that worktree after creation.
+
+Use `bw pulse --json` to inspect managed worktrees. Use `bw new` for tracked files
+only. Both `add` and `new` accept `--from REV` or
 `--branch EXISTING`. Git configuration, hooks and branch references are shared.
 Worktrees are not a sandbox.
 

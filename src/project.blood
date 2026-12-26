@@ -261,7 +261,7 @@ priv fn checkout_source(program: str, args: Vec<str>) -> str needs { std.sys.Fs,
     fail invalid("run bw $verb from the main checkout at $repo")
 }
 
-priv fn linked(args: Vec<str>) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+priv fn linked(args: Vec<str>, create_only: bool) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
     let selected = (args[0] == "new" || args[0] == "ready") && args.len() == 4 && (args[2] == "--from" || args[2] == "--branch")
     if args[0] == "new" && args.len() != 2 && !selected { fail invalid("use bw new NAME [--from REV | --branch BRANCH]") }
     if args[0] == "remove" {
@@ -328,6 +328,12 @@ priv fn linked(args: Vec<str>) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.s
             std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
         }
     } else { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? }
+    // Check the slot under the name lock, not the pre-lock existence hint.
+    // Do not adopt even a partial checkout or repair another agent's markers.
+    if create_only && present(store, key)? {
+        std.sys.Stdio.eprintln("bloodwork: worktree name already in use: $name. Choose another name or inspect with bw pulse.")
+        return 1
+    }
     if verb == "stack" {
         let parent_lock = std.sys.Fs.open("$store/.$first.lock", .ReadWriteCreateNoFollow)?
         defer std.sys.Fs.close_quiet(move parent_lock)
@@ -632,8 +638,8 @@ priv fn expanded_args(repo: str, store: str, args: Vec<str>) -> Vec<str> {
     expanded
 }
 
-priv fn project_command(args: Vec<str>) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, Darwin } {
-    linked(args) catch {
+priv fn project_command(args: Vec<str>, create_only: bool) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, Darwin } {
+    linked(args, create_only) catch {
         std.sys.IoError { kind: .WouldBlock, .. } => {
             std.sys.Stdio.eprintln("bloodwork: workspace busy, retry after the current command finishes")
             1
