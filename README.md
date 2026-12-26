@@ -3,7 +3,11 @@
 
 Git worktrees with private, writable copies of installed packages for Apple silicon Macs.
 
-**0.8.1-rc.44** · Release candidate · macOS on arm64 · APFS · Git
+> [!WARNING]
+> **Bloodwork is in alpha.** Expect bugs and breaking changes. Commit or back up
+> your work before using it on a repository you care about.
+
+**0.8.1-rc.44** · Alpha · macOS on arm64 · APFS · Git
 
 Each agent gets a directory, a Git branch and its own staging area. APFS clones
 share file data until it changes. Use your editor, package manager and build
