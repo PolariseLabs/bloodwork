@@ -8,9 +8,10 @@ import sys
 import tempfile
 import zipfile
 from verify import ROOT, SUITES, verify
+from readme import render
 
 SOURCES = ("cache", "changes", "demand", "folders", "frozen", "gitcore", "index",
-           "instant", "lifecycle", "main", "main_tests", "package", "project", "view")
+           "instant", "lifecycle", "main", "project", "view")
 
 
 def run(*args, cwd=ROOT, **options):
@@ -38,12 +39,14 @@ def main(out):
     toolchain = blood.parent
     if not run(blood, "--version", capture_output=True).stdout.startswith(b"blood 0.0.22 "):
         raise SystemExit("Expected Blood 0.0.22")
-    sources = [name + ".blood" for name in SOURCES] + [name + "_test.py" for name in SUITES]
-    sources += ["verify.py", "release_macos.py", ".gitignore"]
+    sources = [f"src/{name}.blood" for name in SOURCES]
+    sources += [f"tests/{name}_test.py" for name in SUITES]
+    sources += ["package.blood", "tests/main_tests.blood", ".gitignore",
+                "scripts/verify.py", "scripts/release_macos.py", "scripts/readme.py"]
     snapshot = {name: (ROOT / name).read_bytes() for name in sources}
     for step in ("test", "check", "lint", "build"):
         run(blood, step)
-    run(sys.executable, "-B", "view_test.py")
+    run(sys.executable, "-B", "tests/view_test.py")
     with tempfile.TemporaryDirectory(prefix="bw-release-", dir=out.parent) as temporary:
         lab = Path(temporary)
         binary = lab / "bw"
@@ -65,7 +68,7 @@ def main(out):
         if any((ROOT / name).read_bytes() != data for name, data in snapshot.items()):
             raise RuntimeError("Source changed during testing. Rebuild from a stable directory.")
         pack(target / f"bloodwork-{version}-source.zip",
-             snapshot | {"USAGE.txt": help_text})
+             snapshot | {"README.md": render(help_text.decode()).encode()})
         notices = {f"Blood-runtime/{name}": (toolchain / name).read_bytes()
                    for name in ("LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt")}
         pack(target / f"bloodwork-{version}-macos-arm64.zip",

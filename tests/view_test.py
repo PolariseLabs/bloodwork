@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-cli = Path(__file__).with_name("bloodwork").resolve()
+cli = Path(__file__).resolve().parents[1] / "bloodwork"
 
 def exercise(lab):
     source = lab / "repo with spaces"

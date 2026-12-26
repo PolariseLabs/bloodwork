@@ -6,9 +6,8 @@ import subprocess
 import sys
 import tempfile
 
-from pressure_test import Fixture
-
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
+TESTS = ROOT / "tests"
 SUITES = ("daily", "view", "regression", "pressure", "linked", "demand", "pool", "integration", "open")
 
 
@@ -27,16 +26,23 @@ def verify(binary):
     lab = Path(tempfile.mkdtemp(prefix="bw-suite-", dir=ROOT.parent)).resolve()
     try:
         shutil.copy2(binary, lab / "bloodwork")
+        cases = lab / "tests"
+        cases.mkdir()
         for suite in SUITES:
-            shutil.copyfile(ROOT / f"{suite}_test.py", lab / f"{suite}_test.py")
+            shutil.copyfile(TESTS / f"{suite}_test.py", cases / f"{suite}_test.py")
         home = lab / "home"
         home.mkdir()
         env = dict(HOME=str(home), PATH=os.environ["PATH"], BUN_INSTALL_CACHE_DIR=str(home / "cache"),
                    GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", npm_config_offline="true")
         for suite in SUITES:
             print(f"Running {suite}", flush=True)
-            args = [sys.executable, "-B", lab / f"{suite}_test.py"]
+            args = [sys.executable, "-B", cases / f"{suite}_test.py"]
             if suite == "open":
+                sys.path.insert(0, str(TESTS))
+                try:
+                    from pressure_test import Fixture
+                finally:
+                    sys.path.pop(0)
                 fixture = lab / "fixture"
                 fixture.mkdir()
                 args.append(Fixture(fixture).repo)

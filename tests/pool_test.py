@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-CLI = Path(__file__).with_name("bloodwork").resolve()
+CLI = Path(__file__).resolve().parents[1] / "bloodwork"
 
 
 def run(*args, code=0):

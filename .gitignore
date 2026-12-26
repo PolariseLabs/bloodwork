@@ -7,3 +7,10 @@
 *.o
 *.obj
 /bloodwork
+
+# Python integration tests and local release output
+__pycache__/
+*.pyc
+/bw
+/releases/
+.DS_Store

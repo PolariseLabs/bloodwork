@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 
-CLI = Path(__file__).resolve().with_name("bloodwork")
+CLI = Path(__file__).resolve().parents[1] / "bloodwork"
 
 
 class Fixture:

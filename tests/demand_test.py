@@ -8,7 +8,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-CLI = Path(__file__).resolve().with_name("bloodwork")
+CLI = Path(__file__).resolve().parents[1] / "bloodwork"
 
 
 def exercise(base):
