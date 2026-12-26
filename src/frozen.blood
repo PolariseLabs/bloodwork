@@ -76,7 +76,8 @@ priv fn launch_image(repo: str, slot: str, args: Vec<str>, head: str) needs { st
 priv fn image_task(repo: str, slot: str, args: Vec<str>, fresh: bool) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
     let verb = args[0]
     if verb == "sleep" {
-        if mounted(slot)? { pause(slot)? }
+        // Also finish an eject that an earlier busy disk left incomplete.
+        release(slot)?
         return 0
     }
     if verb == "usage" {

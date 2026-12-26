@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 
 CLI = Path(__file__).resolve().parents[1] / "bloodwork"
@@ -116,6 +117,31 @@ def exercise(lab):
     (peer / "note").rename(store / "peer/fs/files/note")
     bw("recover", "peer", "--idle")
     assert (peer / "note").read_text() == "two\n"
+    # A system process can hold the folder, or only its disk, for a moment.
+    def disks():
+        info = subprocess.check_output(["hdiutil", "info"], timeout=30, text=True)
+        blocks = [b for b in info.split("=" * 20) if str(store / "sleeper/volume.") in b]
+        return [line.split()[0] for b in blocks for line in b.splitlines() if line.startswith("/dev/")]
+
+    for held in (asleep / "note", Path(disks()[0])):
+        if not sleeping.is_mount():
+            bw("wake", "sleeper")
+            held = Path(disks()[0])
+        holder = open(held, "rb")
+        timer = threading.Timer(1.5, holder.close)
+        timer.start()
+        bw("sleep", "sleeper")
+        timer.join()
+        assert not sleeping.is_mount() and not disks()
+    # A lasting hold fails without force. A later sleep finishes the eject.
+    bw("wake", "sleeper")
+    with open(disks()[0], "rb"):
+        bw("sleep", "sleeper", fail=True)
+        assert disks()
+    bw("sleep", "sleeper")
+    assert not disks()
+    bw("sleep", "sleeper")
+    assert (Path(bw("wake", "sleeper")) / "note").read_text() == "rest\n"
     bw("sleep", "sleeper")
     bw("sleep", "peer")
     bw("run", "sleeper", "--", "sh", "-c", "exit 7", fail=True)

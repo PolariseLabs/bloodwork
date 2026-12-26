@@ -97,6 +97,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      actions: read # downloads the build from this run
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
