@@ -15,8 +15,5 @@ __pycache__/
 /releases/
 .DS_Store
 
-# Built package served by the local site preview
-/website/*.tgz
-
 # Release tooling
 /node_modules/

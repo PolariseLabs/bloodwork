@@ -1,4 +1,4 @@
-# @polariselabs/bloodwork
+# @polarise/bloodwork
 
 ## 0.9.0-alpha.1
 

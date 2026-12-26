@@ -5,8 +5,8 @@ import json
 from pathlib import Path
 import tarfile
 
-NAME = "@polariselabs/bloodwork"
-AGENT_FILES = ("agents/setup.mjs", "agents/bloodwork/SKILL.md")
+NAME = "@polarise/bloodwork"
+AGENT_FILES = ("agents/setup.mjs", "agents/INSTALL.md", "agents/bloodwork/SKILL.md")
 REPO_FILES = ("LICENSE", "README.md", *AGENT_FILES)
 
 

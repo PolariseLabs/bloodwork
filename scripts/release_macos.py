@@ -42,7 +42,8 @@ def main(out):
         raise SystemExit("Expected Blood 0.0.22")
     sources = [f"src/{name}.blood" for name in SOURCES]
     sources += [f"tests/{name}_test.py" for name in SUITES]
-    sources += ["package.blood", "tests/main_tests.blood", ".gitignore", *REPO_FILES, "CHANGELOG.md",
+    sources += ["package.blood", "tests/main_tests.blood", ".gitignore", *REPO_FILES,
+                "CHANGELOG.md", "CONTRIBUTING.md",
                 "scripts/verify.py", "scripts/release_macos.py", "scripts/readme.py",
                 "scripts/npm_package.py", "scripts/version.py",
                 "scripts/verify_distribution.py", "tests/packaging_test.py"]

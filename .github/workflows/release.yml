@@ -1,0 +1,142 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    # Mac minutes are expensive, so only build for changes that reach the package.
+    paths: [src/**, tests/**, scripts/**, agents/**, package.blood, LICENSE, .github/workflows/release.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  version:
+    name: Version pull request
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - uses: changesets/action@8e7ff653316c02f4d48119ea3c54515d9625d65a # v2.2.0
+        with:
+          version-script: npm run version
+          commit-message: Version Bloodwork
+          pr-title: Version Bloodwork
+
+  check:
+    name: Check for a new version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.version.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(jq -r .version package.json)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # List releases, so an API failure stops the job instead of looking like a new version.
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] && grep -qxF "v$version" <<< "$releases"; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build and test on Apple silicon
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install pinned Blood, Bun and GitButler
+        run: |
+          tools="$RUNNER_TEMP/tools"; mkdir -p "$tools/bin" "$tools/blood"; cd "$tools"
+          get() { curl -fsSL --retry 3 -o "$2" "$1"; echo "$3  $2" | shasum -a 256 -c -; }
+          get https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-macos-arm64.tar.gz blood.tgz c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+          get https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-darwin-aarch64.zip bun.zip b5d6bc2e13caf14e57c89661e89efd073ff16165b41bfe43882616410609cd10
+          get https://releases.gitbutler.com/releases/release/0.23.7-3413/macos/aarch64/GitButler.app.tar.gz but.tgz 3cf740ab7b15ed95bf049bc8abdc38d08cb02636ccbf6ba7e31527926d20e859
+          tar xzf blood.tgz -C blood
+          unzip -q bun.zip
+          tar xzf but.tgz
+          ln -s ../blood/blood bin/blood
+          cp bun-darwin-aarch64/bun bin/bun
+          ln -s ../GitButler.app/Contents/MacOS/gitbutler-tauri bin/but
+          echo "$tools/bin" >> "$GITHUB_PATH"
+      - name: Build, test and package
+        run: python3 -B scripts/release_macos.py "$RUNNER_TEMP/release"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish to GitHub Releases
+    needs: [check, build]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: gh run download "$GITHUB_RUN_ID" --name release --dir release
+      - run: |
+          (cd release && sha256sum -c SHA256SUMS)
+          # This version's section of the changelog.
+          awk -v heading="## $VERSION" '$0 == heading {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md
+          grep -q . notes.md
+          flags=(); case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "v$VERSION" release/* --target "$GITHUB_SHA" --title "Bloodwork $VERSION" --notes-file notes.md "${flags[@]}"
+
+  npm:
+    name: Publish to npm
+    needs: [check, build, release]
+    # Runs after a new release, or by hand to publish one that already exists.
+    if: >-
+      !cancelled() && !failure() && github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/main' && vars.NPM_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing, so there is no token to store.
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: |
+          if npm view "@polarise/bloodwork@$VERSION" version 2>/dev/null | grep -qxF "$VERSION"; then
+            echo "Already on npm"; exit 0
+          fi
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern '*-macos-arm64.tgz' --pattern SHA256SUMS
+          sha256sum -c --ignore-missing SHA256SUMS
+          tag=latest; case "$VERSION" in *-*) tag="${VERSION#*-}"; tag="${tag%%.*}" ;; esac
+          npm publish "./bloodwork-$VERSION-macos-arm64.tgz" --access public --tag "$tag"
