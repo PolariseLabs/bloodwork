@@ -17,3 +17,6 @@ __pycache__/
 
 # Built package served by the local site preview
 /website/*.tgz
+
+# Release tooling
+/node_modules/

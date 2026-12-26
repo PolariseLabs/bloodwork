@@ -9,7 +9,7 @@ import tempfile
 import zipfile
 from verify import ROOT, SUITES, verify
 from readme import render
-from npm_package import AGENT_FILES, npm_package
+from npm_package import REPO_FILES, npm_package
 
 SOURCES = ("cache", "changes", "demand", "folders", "frozen", "gitcore", "index",
            "instant", "lifecycle", "main", "project", "view")
@@ -42,9 +42,9 @@ def main(out):
         raise SystemExit("Expected Blood 0.0.22")
     sources = [f"src/{name}.blood" for name in SOURCES]
     sources += [f"tests/{name}_test.py" for name in SUITES]
-    sources += ["package.blood", "tests/main_tests.blood", ".gitignore", *AGENT_FILES,
+    sources += ["package.blood", "tests/main_tests.blood", ".gitignore", *REPO_FILES, "CHANGELOG.md",
                 "scripts/verify.py", "scripts/release_macos.py", "scripts/readme.py",
-                "scripts/npm_package.py",
+                "scripts/npm_package.py", "scripts/version.py",
                 "scripts/verify_distribution.py", "tests/packaging_test.py"]
     snapshot = {name: (ROOT / name).read_bytes() for name in sources}
     for step in ("test", "check", "lint", "build"):
@@ -67,12 +67,14 @@ def main(out):
         if f'version: "{version}"' not in (ROOT / "package.blood").read_text():
             raise RuntimeError("Version mismatch")
         help_text = run(binary, "--help", capture_output=True).stdout
+        if snapshot["README.md"] != render(help_text.decode()).encode():
+            raise RuntimeError("Run python3 -B scripts/readme.py")
         target = lab / "result"
         target.mkdir()
         if any((ROOT / name).read_bytes() != data for name, data in snapshot.items()):
             raise RuntimeError("Source changed during testing. Rebuild from a stable directory.")
         pack(target / f"bloodwork-{version}-source.zip",
-             snapshot | {"README.md": render(help_text.decode()).encode()})
+             snapshot)
         notices = {f"Blood-runtime/{name}": (toolchain / name).read_bytes()
                    for name in ("LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt")}
         tarball = npm_package(target, version, candidate, help_text, notices)

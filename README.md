@@ -17,12 +17,10 @@ Each agent gets a directory, a Git branch and its own staging area. APFS clones
 share file data until it changes. Use your editor, package manager and build
 tools directly in the new directory.
 
-## Install a local preview with npm
-
-With the tested tarball in the current directory, run
+## Install
 
 ```sh
-npm install -g ./bloodwork-0.9.0-alpha.1-macos-arm64.tgz
+npm install -g @polariselabs/bloodwork@alpha
 bw --version
 ```
 
@@ -31,7 +29,7 @@ or runtime dependencies on Node. If either command is taken, use a separate
 prefix and call the CLI by its full path.
 
 ```sh
-npm install -g --prefix "$HOME/.bloodwork-cli" ./bloodwork-0.9.0-alpha.1-macos-arm64.tgz
+npm install -g --prefix "$HOME/.bloodwork-cli" @polariselabs/bloodwork@alpha
 "$HOME/.bloodwork-cli/bin/bloodwork" --version
 ```
 
@@ -146,3 +144,17 @@ Run `python3 -B scripts/readme.py` after changing CLI help. To build local
 Apple silicon archives in a new directory, run
 `python3 -B scripts/release_macos.py releases`. The candidate has an ad hoc
 signature and is not notarized. macOS may block downloaded builds.
+
+## Release
+
+Run `npx changeset` with any change users will notice, and commit the file it
+writes. On `main`, the release workflow collects those files into a version pull
+request. Merging it builds and tests the CLI on a Mac, then adds the version to
+GitHub Releases. The workflow publishes the same tarball to npm once the
+repository variable `NPM_PUBLISH` is `true`.
+
+## License
+
+[MIT](LICENSE). The CLI includes the runtime and standard library of
+[Blood](https://github.com/anomalyco/blood), also under the MIT License. The npm
+package carries its license and third-party notices in `Blood-runtime`.

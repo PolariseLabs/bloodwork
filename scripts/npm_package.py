@@ -1,4 +1,4 @@
-"""Assemble a local, dependency-free npm tarball from the tested Mac binary."""
+"""Assemble a dependency-free npm tarball from the tested Mac binary."""
 import gzip
 from io import BytesIO
 import json
@@ -7,6 +7,7 @@ import tarfile
 
 NAME = "@polariselabs/bloodwork"
 AGENT_FILES = ("agents/setup.mjs", "agents/bloodwork/SKILL.md")
+REPO_FILES = ("LICENSE", "README.md", *AGENT_FILES)
 
 
 def metadata(version):
@@ -14,7 +15,9 @@ def metadata(version):
         "name": NAME,
         "version": version,
         "description": "Git worktrees with private APFS copies of installed packages",
-        "private": True,
+        "license": "MIT",
+        "repository": {"type": "git", "url": "git+https://github.com/PolariseLabs/bloodwork.git"},
+        "publishConfig": {"access": "public"},
         "os": ["darwin"],
         "cpu": ["arm64"],
         "bin": {"bw": "bin/bw", "bloodwork": "bin/bw"},
@@ -24,7 +27,7 @@ def metadata(version):
 def npm_package(out, version, candidate, help_text, notices):
     files = {"package.json": (json.dumps(metadata(version), indent=2) + "\n").encode(),
              "bin/bw": candidate, "USAGE.txt": help_text, **notices}
-    for name in AGENT_FILES:
+    for name in REPO_FILES:
         files[name] = (Path(__file__).resolve().parents[1] / name).read_bytes()
     path = out / f"bloodwork-{version}-macos-arm64.tgz"
     with path.open("xb") as target, gzip.GzipFile(filename="", fileobj=target, mode="wb", mtime=0) as stream:
@@ -41,7 +44,7 @@ def npm_package(out, version, candidate, help_text, notices):
 
 def inspect_tarball(data, version):
     """Read only the known files. Never extract to disk or run an install hook."""
-    names = {"bin/bw", "USAGE.txt", "package.json", *AGENT_FILES, "Blood-runtime/LICENSE",
+    names = {"bin/bw", "USAGE.txt", "package.json", *REPO_FILES, "Blood-runtime/LICENSE",
              "Blood-runtime/THIRD-PARTY-NOTICES.md", "Blood-runtime/UNICODE-LICENSE.txt"}
     with tarfile.open(fileobj=BytesIO(data), mode="r:gz") as archive:
         files = {}
@@ -57,7 +60,7 @@ def inspect_tarball(data, version):
         raise ValueError("Unexpected npm manifest")
     if not files["USAGE.txt"].startswith(f"Bloodwork {version} |".encode()):
         raise ValueError("Unexpected CLI version in usage text")
-    for name in AGENT_FILES:
+    for name in REPO_FILES:
         if files[name] != (Path(__file__).resolve().parents[1] / name).read_bytes():
-            raise ValueError(f"Unexpected setup resource: {name}")
+            raise ValueError(f"Unexpected repository file: {name}")
     return files["bin/bw"]
