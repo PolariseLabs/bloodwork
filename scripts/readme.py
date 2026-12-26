@@ -17,7 +17,7 @@ def render(help_text):
             break
         if line.startswith("  bw ") and "    " in line.strip():
             command, summary = line.strip().split("    ", 1)
-            commands.append(f"| `{command}` | {summary} |")
+            commands.append(f"| `{command}` | {summary.strip()} |")
     if len(commands) < 6:
         raise ValueError("Unexpected CLI help format")
     table = "\n".join(commands)
@@ -77,15 +77,17 @@ Worktrees are not a sandbox.
 ## Clean up and recover
 
 Save your changes, stop running processes and return to the original repository.
-Preview removal first. The branch stays available.
+For a worktree with private packages, preview what would be removed.
+The branch stays available.
 
 ```sh
-bw remove feature/search
+bw remove feature/search --discard-packages
 ```
 
-Add `--confirm` to remove a clean worktree. Ignored files block removal.
-Add `--discard-packages` only when you are ready to lose private changes
-inside the recorded dependency directories.
+The preview leaves your files in place. Add `--confirm` only if you are
+ready to lose private changes inside the recorded dependency directories.
+Other ignored files block removal. Omit `--discard-packages` for a
+tracked-files-only worktree.
 
 After an interruption, inspect the workspace before editing it. A package
 view can still link to the source. Stop all processes using the workspace
