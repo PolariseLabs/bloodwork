@@ -91,6 +91,9 @@ Nothing is deleted until you add `--confirm`. That deletes the worktree and its
 packages, and keeps the branch. Bloodwork refuses if there are other files you
 could lose.
 
+If you've built the project, add `--discard-ignored` too. The preview lists each
+file and folder it would delete, such as `dist/` or `.env`.
+
 If something was interrupted, stop everything using the worktree, then run
 `bw recover feature/search --idle`.
 

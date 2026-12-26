@@ -209,7 +209,7 @@ priv fn recover_revision(base: Repository, slot: str, name: str) needs { std.tas
     let transfer = present(slot, "git-source")?
     if transfer { resume_transfer(base, slot, branch, tip)? }
     if present(slot, "files")? && !empty_stage(slot)? { fail invalid(slot) }
-    let _ = require_clean_workspace(base, slot, branch, false)?
+    let _ = require_clean_workspace(base, slot, branch, false, false)?
     verify_revision(base, root, branch, tip)?
     if transfer { std.sys.Fs.remove("$slot/git-source")? }
     finish_revision(slot)?
@@ -828,8 +828,36 @@ priv fn private_installation(state: str) -> bool {
     state == "private" || state == "private-unverified" || state == "service-lock-changed"
 }
 
-priv fn require_clean_workspace(base: Repository, slot: str, branch: str, discard: bool) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+// What a removal may delete along with the checkout. Ignored paths stay
+// listed so both the preview and the result name them.
+priv struct Clearance {
+    detachable: bool = false,
+    ignored: Vec<str>,
+}
+
+// Git deletes ignored files along with a worktree. Refuse if one holds a
+// separate repository, whose commits may exist nowhere else.
+priv fn check_ignored(base: Repository, root: str, paths: Vec<str>) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if paths.is_empty() { return }
+    let cmd = std.sys.command("/usr/bin/env")
+    // A dry run names any repository it would skip. Pin its language.
+    cmd.args = ["LC_ALL=C", base.program.clone(), "-C", root.clone(), "-c", "core.fsmonitor=false",
+        "--literal-pathspecs", "clean", "-n", "-d", "-X", "--"]
+    for path in paths { cmd.args.push(path.clone()) }
+    cmd.timeout_ns = 180000000000
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 0 }) {
+        std.sys.Stdio.eprintln(result.stderr)
+        fail invalid(root)
+    }
+    for line in result.stdout.split("\n") {
+        if !line.is_empty() && !line.starts_with("Would remove ") { fail invalid("another repository inside ignored files at $root. Move it out first") }
+    }
+}
+
+priv fn require_clean_workspace(base: Repository, slot: str, branch: str, discard: bool, discard_ignored: bool) -> Clearance needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let detachable = false
+    let ignored = Vec.new<str>()
     let root = "$slot/project"
     let admin = unlocked_admin(base, root, branch)?
     if std.sys.Fs.stat("$admin/index")?.kind != .File { fail invalid(admin) }
@@ -860,19 +888,25 @@ priv fn require_clean_workspace(base: Repository, slot: str, branch: str, discar
                     fail invalid("private dependencies at $path. Inspect them before adding --discard-packages")
                 }
             }
-            fail invalid("untracked or ignored path $path. Move it out or commit it first")
+            if discard_ignored {
+                // The status check below still refuses anything not ignored.
+                ignored.push(path.clone())
+                continue
+            }
+            fail invalid("untracked or ignored path $path. Move it out or commit it first. For files Git ignores, preview with --discard-ignored")
         }
         if !entry.starts_with("H ") || entry.starts_with("H 160000 ") { fail invalid("special index flags or submodule at $root") }
     }
     if !git_with(base.program, root, ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.filemode=true", "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"])?.is_empty() {
         fail invalid("pending changes in $root. Commit or move them first")
     }
+    check_ignored(base, root, ignored)?
     let marker = if present(slot, "starting")? { "starting" } else { "base" }
     let oid = verified_oid(std.bytes.of_str(read_marker("$slot/$marker")?))?
     if !exact_files(root, admin, oid.len() / 2)? && !compare_contents(root, admin, Comparison { program: base.program.clone() })? {
         fail invalid("could not verify tracked files against HEAD at $root. Inspect local edits before removal")
     }
-    detachable
+    Clearance { detachable: detachable, ignored: move ignored }
 }
 
 // Use RENAME_EXCL for checkout files, indexes and package moves.
@@ -966,7 +1000,7 @@ priv fn discard_held(slot: str, saved: str, guard: std.os.Fd) needs { std.sys.Fs
 
 // dup clears close-on-exec on just the duplicate. Let Git keep this
 // workspace busy even if its parent dies before worktree removal returns.
-priv fn git_remove(base: Repository, slot: str, registration: std.os.Fd, lock: std.os.Fd, discard: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
+priv fn git_remove(base: Repository, slot: str, registration: std.os.Fd, lock: std.os.Fd, discard: bool, discard_ignored: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
     let root = "$slot/project"
     let name = slot_name(slot)?
     let branch = slot_branch(slot, name)?
@@ -992,7 +1026,7 @@ priv fn git_remove(base: Repository, slot: str, registration: std.os.Fd, lock: s
         if std.sys.Fs.stat(slot)?.kind != .Dir || std.sys.Fs.stat(root)?.kind != .Dir ||
             present(slot, ".borrow")? || branch != slot_branch(slot, name)? ||
             (present(slot, ".retiring")? && present(root, "node_modules")?) { fail invalid(slot) }
-        let _ = require_clean_workspace(base, slot, branch, discard)?
+        let _ = require_clean_workspace(base, slot, branch, discard, discard_ignored)?
         let _ = git_with(base.program, base.root, ["-c", "core.fsmonitor=false", "worktree", "remove", root.clone()])?
         return
     }
@@ -1000,7 +1034,7 @@ priv fn git_remove(base: Repository, slot: str, registration: std.os.Fd, lock: s
     fail invalid(root)
 }
 
-priv fn retire_packages(base: Repository, slot: str, name: str, registration: std.os.Fd, lock: std.os.Fd) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, Darwin } fails { std.sys.IoError } {
+priv fn retire_packages(base: Repository, slot: str, name: str, registration: std.os.Fd, lock: std.os.Fd, discard_ignored: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, Darwin } fails { std.sys.IoError } {
     let root = "$slot/project"
     let dir = "$root/node_modules"
     let stage = "$slot/.retiring"
@@ -1016,7 +1050,7 @@ priv fn retire_packages(base: Repository, slot: str, name: str, registration: st
     }
     // Keep the staged root intact until Git succeeds and the checkout
     // disappears. Git handles any nested installations in the checkout.
-    git_remove(base, slot, registration, lock, true) catch {
+    git_remove(base, slot, registration, lock, true, discard_ignored) catch {
         e => {
             restore_packages(base, slot, name) catch {
                 std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodwork: packages preserved at $stage. Inspect before using bw recover $name --idle")
@@ -1038,10 +1072,13 @@ priv fn remove_workspace(base: Repository, slot: str, args: Vec<str>, lock: std.
     let name = args[1]
     let branch = slot_branch(slot, name)?
     let discard = args.contains("--discard-packages")
+    let discard_ignored = args.contains("--discard-ignored")
     let reopen = if workspace_key(branch).is_empty() { "" } else { "Reopen with bw add $name --branch $branch\n" }
     if !args.contains("--confirm") {
-        let _ = require_clean_workspace(base, slot, branch, discard)?
+        let cleared = require_clean_workspace(base, slot, branch, discard, discard_ignored)?
         let extra = if discard { " --discard-packages" } else { "" }
+        if discard_ignored { extra = "$extra --discard-ignored" }
+        for path in cleared.ignored { std.sys.Stdio.write_out("Would delete ignored $path\n")? }
         std.sys.Stdio.write_out("Would remove $root and its managed caches. Keep branch $branch. Stop workspace processes, then run bw remove $name$extra --confirm\n$reopen")?
         return
     }
@@ -1056,13 +1093,14 @@ priv fn remove_workspace(base: Repository, slot: str, args: Vec<str>, lock: std.
     std.sys.Fs.lock(registration, .Shared)?
     if std.sys.Fs.stat(store)?.kind != .Dir || std.sys.Fs.stat(slot)?.kind != .Dir ||
         present(slot, ".borrow")? || present(slot, ".retiring")? || branch != slot_branch(slot, name)? { fail invalid(slot) }
-    let detachable = require_clean_workspace(base, slot, branch, discard)?
-    if detachable && private_installation(package_state(slot)?) {
-        retire_packages(base, slot, name, registration, lock)?
+    let cleared = require_clean_workspace(base, slot, branch, discard, discard_ignored)?
+    if cleared.detachable && private_installation(package_state(slot)?) {
+        retire_packages(base, slot, name, registration, lock, discard_ignored)?
     } else {
-        git_remove(base, slot, registration, lock, discard)?
+        git_remove(base, slot, registration, lock, discard, discard_ignored)?
     }
     if std.sys.Fs.exists(root)? { fail invalid("worktree still present, inspect $root") }
     retire_metadata(slot) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodwork: preserved metadata, inspect $slot") }
+    for path in cleared.ignored { std.sys.Stdio.write_out("Deleted ignored $path\n")? }
     std.sys.Stdio.write_out("Removed $root. Kept branch $branch.\n$reopen")?
 }

@@ -265,11 +265,11 @@ priv fn linked(args: Vec<str>, create_only: bool) -> u8 needs { std.os.Libc, std
     let selected = (args[0] == "new" || args[0] == "ready") && args.len() == 4 && (args[2] == "--from" || args[2] == "--branch")
     if args[0] == "new" && args.len() != 2 && !selected { fail invalid("use bw new NAME [--from REV | --branch BRANCH]") }
     if args[0] == "remove" {
-        if args.len() < 2 || args.len() > 4 { fail invalid("use bw remove NAME [--discard-packages] [--confirm]") }
+        if args.len() < 2 || args.len() > 5 { fail invalid("use bw remove NAME [--discard-packages] [--discard-ignored] [--confirm]") }
         for i in 2..args.len() {
-            if args[i] != "--confirm" && args[i] != "--discard-packages" { fail invalid(args[i]) }
+            if args[i] != "--confirm" && args[i] != "--discard-packages" && args[i] != "--discard-ignored" { fail invalid(args[i]) }
+            for j in 2..i { if args[i] == args[j] { fail invalid("duplicate remove option") } }
         }
-        if args.len() == 4 && args[2] == args[3] { fail invalid("duplicate remove option") }
     }
     let program = git_program()
     // A previously opened workspace remains usable on an unborn main branch.
@@ -522,7 +522,15 @@ priv fn linked_locked(base: Repository, store: str, name: str, args: Vec<str>, l
         std.sys.Stdio.write_out("$root\n")?
         return 0
     }
-    if verb == "recover" { recover_view(repo, slot)?; return 0 }
+    if verb == "recover" {
+        if !present(slot, ".borrow")? && !present(slot, "starting")? && !present(slot, ".hydrating")? {
+            std.sys.Stdio.eprintln("Nothing to recover in $name")
+            std.sys.Stdio.write_out("$root\n")?
+            return 0
+        }
+        recover_view(repo, slot)?
+        return 0
+    }
     if std.sys.Fs.exists("$slot/.borrow")? {
         std.sys.Stdio.eprintln("bloodwork: interrupted dependency view. Stop all workspace processes, then use bw recover $name --idle. Inspect $slot if recovery fails.")
         fail invalid(slot)
