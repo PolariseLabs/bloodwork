@@ -1,4 +1,4 @@
-"""Copy the version changesets chose into the Blood source and README."""
+"""Copy the version changesets chose into the Blood source."""
 import json
 from pathlib import Path
 import re
@@ -14,7 +14,7 @@ def main():
     old, = re.findall(r'^\s*version: "([^"]+)"$', package.read_text(), re.M)
     # The CLI prints its version in --version and at the top of --help.
     updated = {}
-    for name, count in (("package.blood", 1), ("src/main.blood", 2), ("README.md", 1)):
+    for name, count in (("package.blood", 1), ("src/main.blood", 2)):
         text = (ROOT / name).read_text()
         if text.count(old) != count:
             raise SystemExit(f"Expected {old} {count} times in {name}")

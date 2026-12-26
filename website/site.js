@@ -1,18 +1,12 @@
 (() => {
   const start = document.querySelector('#install');
-  const { tarball } = start.dataset;
-  // Local preview only. Keep command text independent of paths and queries.
-  if (!/^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(location.origin) ||
-      !/^bw-[a-f0-9]{12}\.tgz$/.test(tarball)) return;
-
   const tabs = [...start.querySelectorAll('[role=tab]')];
   const panel = start.querySelector('[role=tabpanel]');
   const status = document.querySelector('#copy-status');
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
-  const url = location.origin + '/' + tarball;
   const modes = [
-    ['Set up Bloodwork from ', location.origin + '/setup.txt', ' and read its skill.'],
-    ['npm i -g ', url, '']
+    ['Set up Bloodwork from ', new URL('setup.md', location.href).href, ' and read its skill.'],
+    ['npm i -g ', '@polarise/bloodwork@alpha', '']
   ];
   const button = start.querySelector('.snippet');
   const text = button.querySelector('.snippet-text');
@@ -85,10 +79,6 @@
     });
   });
 
-  for (const other of document.querySelectorAll('[data-alternate]')) {
-    other.querySelector('.snippet-text').textContent = 'npm i -g --prefix "$HOME/.bloodwork-cli" ' + url;
-    other.append(button.querySelector('.copy').cloneNode(true));
-  }
   for (const control of document.querySelectorAll('.snippet')) makeCopyable(control);
   select(0);
   start.hidden=false;
