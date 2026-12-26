@@ -121,7 +121,7 @@ jobs:
       !cancelled() && !failure() && github.event_name != 'pull_request' &&
       github.ref == 'refs/heads/main' && vars.NPM_PUBLISH == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: read
       id-token: write # npm trusted publishing, so there is no token to store.
@@ -141,3 +141,20 @@ jobs:
           sha256sum -c --ignore-missing SHA256SUMS
           tag=latest; case "$VERSION" in *-*) tag="${VERSION#*-}"; tag="${tag%%.*}" ;; esac
           npm publish "./bloodwork-$VERSION-macos-arm64.tgz" --access public --tag "$tag"
+      - name: Point latest at this version until there is a stable release
+        run: |
+          package=@polarise/bloodwork
+          latest=$(npm view "$package" dist-tags.latest)
+          case "$latest" in
+            "$VERSION") echo "Already latest"; exit 0 ;;
+            *-*) ;;
+            *) echo "Keeping stable $latest"; exit 0 ;;
+          esac
+          # npm can take a few minutes to list a new version.
+          for _ in {1..40}; do
+            if npm view "$package@$VERSION" version 2>/dev/null | grep -qxF "$VERSION"; then
+              npm dist-tag add "$package@$VERSION" latest; exit
+            fi
+            sleep 15
+          done
+          echo "::error::$VERSION is not listed on npm yet. Rerun this job later."; exit 1
