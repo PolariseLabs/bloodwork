@@ -1003,6 +1003,98 @@ def checkout_settings(f):
     assert f.call('git','config','core.ignoreStat').stdout.strip()=='true'
 
 
+def tracked_links(f):
+    # One committed link must not make a selected revision copy every file.
+    src=f.repo/'src'
+    (src/'deep').mkdir(parents=True)
+    for i in range(300):(src/f'file-{i}').write_text(str(i))
+    (src/'deep/only').write_text('kept')
+    (f.repo/'top').symlink_to('src/file-1')
+    (src/'folder').symlink_to('deep')
+    f.call('git','add','.')
+    f.call('git','commit','-qm','links')
+    f.call('git','branch','topic/same')
+    f.call('git','switch','-qc','topic/next')
+    (src/'file-2').write_text('next')
+    f.call('git','commit','-qam','next')
+    f.call('git','switch','-q','main')
+    # Timestamps in the same tick as the index need Git's content check.
+    time.sleep(1.1)
+    f.call('git','update-index','--refresh')
+    (f.repo/'.git/index').touch()
+    def check(name,args,text='2',cloned=True):
+        root=Path(f.bw('new',name,*args).stdout.strip())
+        assert (root.parent/'files').is_dir()==cloned,name
+        assert os.readlink(root/'top')=='src/file-1' and os.readlink(root/'src/folder')=='deep'
+        assert (root/'src/folder/only').read_text()=='kept' and (root/'src/file-2').read_text()==text
+        assert f.call('git','status','--porcelain',cwd=root).stdout==''
+        f.call('git','diff-index','--quiet','HEAD','--',cwd=root)
+        (root/'top').unlink()
+        assert f.call('git','status','--porcelain',cwd=root).stdout.strip()=='D top'
+    check('plain',[])
+    check('tip',['--from','HEAD'])
+    check('branch',['--branch','topic/same'])
+    check('next',['--from','topic/next'],'next')
+    # Local edits and extra files stay behind while links are still shared.
+    (src/'file-3').write_text('private')
+    (src/'secret').write_text('private')
+    check('dirty',['--from','HEAD'])
+    assert not (f.store/'dirty/project/src/secret').exists()
+    assert (f.store/'dirty/project/src/file-3').read_text()=='3'
+    (src/'file-3').write_text('3')
+    (src/'secret').unlink()
+    f.call('git','update-index','--refresh')
+    # A changed or missing link needs Git, and the source edit stays local.
+    (f.repo/'top').unlink()
+    (f.repo/'top').symlink_to('src/file-4')
+    check('changed',['--from','HEAD'],cloned=False)
+    (f.repo/'top').unlink()
+    root=Path(f.bw('new','missing','--from','HEAD').stdout.strip())
+    assert os.readlink(root/'top')=='src/file-1' and not (root.parent/'files').exists()
+    f.call('git','checkout','--','top')
+    # A tracked directory replaced by a link must never be cloned as one.
+    (src/'deep').rename(f.lab/'moved')
+    (src/'deep').symlink_to(f.lab/'moved')
+    root=Path(f.bw('new','replaced','--from','HEAD').stdout.strip())
+    assert not (root/'src/deep').is_symlink() and (root/'src/deep/only').read_text()=='kept'
+    assert not (root.parent/'files').exists()
+
+
+def wide_delta(f):
+    # A source that is many commits behind still shares its unchanged files.
+    src=f.repo/'src'
+    src.mkdir()
+    for i in range(2800):(src/f'a-longer-file-name-{i}').write_text(str(i))
+    f.call('git','add','.')
+    f.call('git','commit','-qm','wide')
+    f.call('git','switch','-qc','topic/wide')
+    for i in range(650):(src/f'a-longer-file-name-{i}').write_text('changed')
+    f.call('git','commit','-qam','many changes')
+    raw=f.call('git','diff-tree','-r','--raw','--no-renames','-z','main','topic/wide').stdout
+    assert len(raw)>65536
+    f.call('git','switch','-q','main')
+    time.sleep(1.1)
+    (f.repo/'.git/index').touch()
+    root=Path(f.bw('new','wide','--from','topic/wide').stdout.strip())
+    assert (root.parent/'files').is_dir()
+    assert (root/'src/a-longer-file-name-649').read_text()=='changed'
+    assert (root/'src/a-longer-file-name-650').read_text()=='650'
+    assert f.call('git','status','--porcelain',cwd=root).stdout==''
+
+
+def outside_links(f):
+    # Sharing contained links must not admit one that leaves the repository.
+    (f.lab/'target').write_text('outside')
+    (f.repo/'out').symlink_to('../target')
+    f.call('git','add','out')
+    f.call('git','commit','-qm','outside')
+    time.sleep(1.1)
+    (f.repo/'.git/index').touch()
+    for name,args in [('plain',[]),('picked',['--from','HEAD'])]:
+        f.bw('new',name,*args,ok=False)
+        assert not os.path.lexists(f.store/name/'project/out')
+
+
 def hidden_status(f):
     root=f.new('desk')
     def git(*args):return f.call('git',*args,cwd=root).stdout.strip()
@@ -1370,7 +1462,7 @@ def divergent_branch(f):
         assert (src/'file-1').read_text()=='1' and (src/'file-5').is_file()
         f.bw('remove',name,'--confirm')
     assert not list(f.store.glob('.interrupted-*'))
-    # Even a single added symlink requires the full Git path.
+    # A symlink that differs between the commits requires the full Git path.
     other=Path(f.bw('new','link','--branch','topic/link').stdout.strip())
     assert (other/'src/link').is_symlink() and not (other.parent/'files').exists()
     assert (other/'src/link').read_text()=='changed'
@@ -4602,7 +4694,7 @@ def parallel_ready(f):
 
 if __name__=='__main__':
     if not __debug__:raise SystemExit('Enable Python assertions')
-    for case in [agent_claims,discard_ignored,nothing_to_recover,registration_extras,historical_stack,registration_edits,scoped_layout,adjacent_scopes,filtered_checkout,repeated_merge,preserved_merge,checkout_settings,preserved_times,checkout_guard,frozen_guard,omitted_registration,queued_registration,pending_registration,broken_registration,pending_pick,hidden_submodule,status_head,hidden_status,operation_status,status_drift,path_readers,list_failure,combined_lookup,selected_unborn,identical_recovery,replaced_objects,shallow_review,relative_include,identical_history,replacement_tree,ancestry_failure,transfer_checks,relative_global,relative_start,parallel_reopen,packed_drift,retry_occupied,parallel_branches,vanished_worktree,vanished_parent,service_cleanup,service_locks,ancestor_locks,fresh_directory_links,mixed_installations,nested_installation,many_installations,registration_retry,last_registration,parallel_removal,compile_link,cache_tracking,cache_case,cache_repositories,automatic_cache,removal_guards,first_install_cleanup,cache_replacements,cache_unborn,cache_aliases,directory_links,deep_packages,wide_packages,merge_collisions,merge_settings,merge_strategies,merge_repeat,merge_concurrent,index_hook,new_registration,mixed_virtual,virtual_layout,virtual_view,nested_view,workspace_layout,workspace_view,reftable_interrupt,unborn_refs,reftable_names,snapshot_advice,branch_case,branch_prefix_race,lock_advice,scoped_names,slot_aliases,dirty_attribute_removal,dirty_selection,dirty_checkout,dirty_interrupt,dirty_rename,dirty_drift,dirty_hooks,dirty_fallback,local_install,filtered_links,prior_install,ready_without_bun,relocated_links,relocation_chain,filtered_scopes,partitioned_packages,remove_queued,removal_rollback,removal_interrupt,removal_orphan,removal_monitor,removal_swap,removal_links,publication_progress,
+    for case in [agent_claims,discard_ignored,nothing_to_recover,registration_extras,historical_stack,registration_edits,scoped_layout,adjacent_scopes,filtered_checkout,repeated_merge,preserved_merge,checkout_settings,tracked_links,wide_delta,outside_links,preserved_times,checkout_guard,frozen_guard,omitted_registration,queued_registration,pending_registration,broken_registration,pending_pick,hidden_submodule,status_head,hidden_status,operation_status,status_drift,path_readers,list_failure,combined_lookup,selected_unborn,identical_recovery,replaced_objects,shallow_review,relative_include,identical_history,replacement_tree,ancestry_failure,transfer_checks,relative_global,relative_start,parallel_reopen,packed_drift,retry_occupied,parallel_branches,vanished_worktree,vanished_parent,service_cleanup,service_locks,ancestor_locks,fresh_directory_links,mixed_installations,nested_installation,many_installations,registration_retry,last_registration,parallel_removal,compile_link,cache_tracking,cache_case,cache_repositories,automatic_cache,removal_guards,first_install_cleanup,cache_replacements,cache_unborn,cache_aliases,directory_links,deep_packages,wide_packages,merge_collisions,merge_settings,merge_strategies,merge_repeat,merge_concurrent,index_hook,new_registration,mixed_virtual,virtual_layout,virtual_view,nested_view,workspace_layout,workspace_view,reftable_interrupt,unborn_refs,reftable_names,snapshot_advice,branch_case,branch_prefix_race,lock_advice,scoped_names,slot_aliases,dirty_attribute_removal,dirty_selection,dirty_checkout,dirty_interrupt,dirty_rename,dirty_drift,dirty_hooks,dirty_fallback,local_install,filtered_links,prior_install,ready_without_bun,relocated_links,relocation_chain,filtered_scopes,partitioned_packages,remove_queued,removal_rollback,removal_interrupt,removal_orphan,removal_monitor,removal_swap,removal_links,publication_progress,
                  registration_races,stalled_scan,delayed_ready,waiting_changes,publication_handoff,delayed_publication,native_configuration,parallel_ready,
                  inside_checkout,changed_branch,relative_registration,decomposed_registration,private_root_changes,nested_packages,
                  selection,preservation,active,existing_feature,native_ready,interrupted_checkout,writable_packages,
