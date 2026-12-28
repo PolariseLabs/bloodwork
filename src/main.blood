@@ -582,12 +582,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         }
     }
     if args.len() == 1 && args[0] == "--version" {
-        line("bloodwork 0.9.0-alpha.2")
+        line("bloodwork 0.9.0-alpha.3")
         return 0
     }
     let full = args.len() == 1 && args[0] == "--help-all"
     if full || args.len() == 0 || args.len() == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
-        line("Bloodwork 0.9.0-alpha.2 | Apple silicon | APFS")
+        line("Bloodwork 0.9.0-alpha.3 | Apple silicon | APFS")
         line("  Run from a trusted Git checkout. Keep the source and its packages idle during setup.")
         line("")
         line("  bw add NAME         Open a worktree with private copies of installed packages.")
