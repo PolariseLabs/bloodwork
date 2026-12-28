@@ -17,7 +17,7 @@ priv fn shortcut(args: Vec<str>) -> bool {
     }
 }
 
-// With a verified all-regular index, enumerate only tracked directories.
+// With a verified index of files and contained links, enumerate only tracked directories.
 // Never descend into ignored dependencies. Require an exact path match,
 // falling back to Git for normalization and other unusual layouts.
 priv fn extra_paths(src: str, rel: str, tracked: Set<str>, mut inventory: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -28,7 +28,7 @@ priv fn extra_paths(src: str, rel: str, tracked: Set<str>, mut inventory: str) -
             inventory.push("? $part\x00")
         } else if entry.kind == .Dir {
             count += extra_paths(src, part, tracked, mut inventory)?
-        } else if entry.kind == .File { count += 1 }
+        } else if entry.kind == .File || (entry.kind == .Symlink && tracked.contains("$part\x00")) { count += 1 }
         else { fail invalid(part) }
     }
     count

@@ -216,16 +216,17 @@ priv fn recover_revision(base: Repository, slot: str, name: str) needs { std.tas
     std.sys.Stdio.write_out("$root\n")?
 }
 
-// A verified source index has only regular files. Let Git perform a
-// two-tree checkout for small regular changes. Use a native checkout for
-// links, submodules, changed conversion rules or mostly different trees.
+// A verified source index has only regular files and contained links. Let
+// Git perform a two-tree checkout for small regular changes. Use a native
+// checkout for changed links, submodules, changed conversion rules or mostly different trees.
 priv fn small_delta(base: Repository, head: str, files: u64) -> bool needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let raw = git_with(base.program, base.root, ["diff-tree", "-r", "--raw", "--no-commit-id", "--no-renames",
         "--ignore-submodules=none", "-z", base.head.clone(), head.clone(), "--"])?
     if raw.is_empty() { return true }
     if !raw.ends_with("\x00") { return false }
     let parts = raw.split("\x00")
-    if parts.len() % 2 != 1 || parts.len() / 2 * 4 > files || raw.len() > 65536 { return false }
+    // The paths below become one argument list, half of macOS's limit at most.
+    if parts.len() % 2 != 1 || parts.len() / 2 * 4 > files || raw.len() > 524288 { return false }
     let paths = Vec.new<str>()
     for i in 0..parts.len() / 2 {
         paths.push(parts[2 * i + 1].clone())
@@ -540,10 +541,7 @@ priv fn ordinary_files(root: str, v: [u8], oid_bytes: u64) -> bool needs { std.s
         let path = std.text.from_utf8_slice(v[at + fixed..at + fixed + flags]) catch { std.Malformed { .. } => return false }
         if path.starts_with("/") || path.split("/").contains("..") { return false }
         let file = std.sys.Fs.stat("$root/$path") catch { std.sys.IoError { .. } => return false }
-        if indexed(v, at + 24) == 0xa000 {
-            // Compare the link itself. The target may be absent or edited.
-            if file.kind != .Symlink || !matches_stat(v, at, file) { return false }
-        } else if !matches_entry(v, at, file) { return false }
+        if !matches_entry(v, at, file) { return false }
         at += ((fixed + flags + 8) / 8) * 8
     }
     // A split index can hide unchanged entries in the shared file.

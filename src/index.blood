@@ -20,6 +20,8 @@ priv fn v2_header(v: [u8]) -> bool {
 }
 
 priv fn matches_entry(v: [u8], at: u64, file: std.sys.Stat) -> bool {
+    // Compare a link itself. Its target may be absent or edited.
+    if indexed(v, at + 24) == 0xa000 { return file.kind == .Symlink && matches_stat(v, at, file) }
     file.kind == .File && (indexed(v, at + 24) & 64) == (file.mode.to_u64() & 64) && matches_stat(v, at, file)
 }
 
@@ -64,7 +66,7 @@ priv fn prime_range(src: str, dst: str, mut fresh: [u8], offset: u64, count: u64
         }
         let a = std.sys.Fs.stat("$src/$part")?
         let b = std.sys.Fs.stat("$dst/$part")?
-        if !matches_entry(fresh, at, a) || b.kind != .File || a.len != b.len || a.mode != b.mode ||
+        if !matches_entry(fresh, at, a) || b.kind != a.kind || a.len != b.len || a.mode != b.mode ||
             a.modified.ns != b.modified.ns || b.changed.ns <= 0 { return false }
         let t = b.changed.ns.to_u64()
         put_word(mut fresh, at, t / 1000000000)
@@ -77,7 +79,7 @@ priv fn prime_range(src: str, dst: str, mut fresh: [u8], offset: u64, count: u64
 }
 
 // Only accept the ordinary v2 format with a valid cache-tree root equal
-// to HEAD^{tree}. An invalidated cache tree, flags, links, unknown extensions,
+// to HEAD^{tree}. An invalidated cache tree, flags, escaping links, unknown extensions,
 // stale stat data or a split index all go through Git's full status/read-tree.
 priv fn clean_index(base: Repository, mut tracked: Set<str>) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
     if base.head.len() != 40 { return [] }
@@ -100,10 +102,14 @@ priv fn scan_index(base: Repository, v: [u8], index_time: i64, mut tracked: Set<
         let next = at + ((62 + length + 8) / 8) * 8
         if next + 20 > v.len() || v[end] != 0 { return false }
         let mode = indexed(v, at + 24)
-        if mode != 0x81a4 && mode != 0x81ed { return false }
+        let link = mode == 0xa000
+        if mode != 0x81a4 && mode != 0x81ed && !link { return false }
         let part = std.text.from_utf8_slice(v[at + 62..end]) catch { std.Malformed { .. } => return false }
         if part.starts_with("/") || part.split("/").contains("..") { return false }
         let _ = tracked.insert(part.clone())
+        // Paths cannot contain NUL. Mark links apart from directories,
+        // so a link that replaced a tracked directory is never accepted.
+        if link { let _ = tracked.insert("$part\x00") }
         let parent = std.path.parent(part) ?? ""
         while !parent.is_empty() && parent != "." {
             if tracked.contains(parent) { break }
@@ -112,7 +118,7 @@ priv fn scan_index(base: Repository, v: [u8], index_time: i64, mut tracked: Set<
         }
         let file = std.sys.Fs.stat("${base.root}/$part") catch {
             std.sys.IoError { kind: .NotFound, .. } => {
-                if !repair || (restore.len() + 1) * 4 > n { return false }
+                if !repair || link || (restore.len() + 1) * 4 > n { return false }
                 restore.push(part.clone())
                 at = next
                 continue
@@ -121,9 +127,9 @@ priv fn scan_index(base: Repository, v: [u8], index_time: i64, mut tracked: Set<
         }
         // Leave racily clean entries to Git's own content check.
         if file.modified.ns >= index_time || !matches_entry(v, at, file) {
-            if !repair || file.kind != .File || (restore.len() + 1) * 4 > n { return false }
+            if !repair || link || file.kind != .File || (restore.len() + 1) * 4 > n { return false }
             restore.push(part.clone())
-        }
+        } else if link { validate_link(base.root, "${base.root}/$part")? }
         at = next
     }
     if at + 49 > v.len() || indexed(v, at) != 0x54524545 || at + 28 + indexed(v, at + 4) != v.len() { return false }
