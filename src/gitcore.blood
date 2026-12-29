@@ -193,6 +193,21 @@ priv fn verify_branch(base: Repository, root: str, name: str) needs { std.sys.Pr
     }
 }
 
+// Removal keeps every branch, so it may follow a workspace that was
+// renamed or switched since creation. A detached HEAD can hold commits
+// that no branch keeps. Leave it for the user to put on one.
+priv fn current_branch(base: Repository, root: str) -> str needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if registered_admin(base.root, root)?.is_empty() { fail invalid("unverified worktree registration at $root") }
+    let found = git_with(base.program, root, ["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel", "--symbolic-full-name", "--verify", "HEAD"])?
+    let owner = "${base.root}/.git\n$root\n"
+    if !found.starts_with(owner) { fail invalid("workspace no longer belongs to this repository: $root") }
+    let prefix = "${owner}refs/heads/"
+    if !found.starts_with(prefix) || !found.ends_with("\n") || found.len() < prefix.len() + 2 {
+        fail invalid("no branch checked out at $root. Switch to one that keeps its commits before removal")
+    }
+    found[prefix.len()..found.len() - 1].clone()
+}
+
 // The normal status display can be configured to hide untracked files.
 // Never let a display preference or special index flag certify a clean
 // workspace. Ignored dependencies remain usable in the agent checkout.

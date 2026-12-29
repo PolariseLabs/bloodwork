@@ -496,6 +496,7 @@ priv fn linked_locked(base: Repository, store: str, name: str, args: Vec<str>, l
     } else if std.sys.Fs.stat(slot)?.kind != .Dir || std.sys.Fs.stat(root)?.kind != .Dir || !std.sys.Fs.exists("$slot/base")? || verb == "stack" { fail invalid(slot) }
     if !verified { let _ = verified_oid(std.sys.Fs.read("$slot/base")?)? }
     if verb == "recover" || verb == "usage" { check_owner(repo, root)? }
+    else if verb == "remove" && !present(slot, "starting")? { let _ = current_branch(base, root)? }
     else if !verified { verify_branch(base, root, slot_branch(slot, name)?)? }
     // The base is published before removing the checkout marker. If
     // interrupted in between, verify ownership before finishing cleanup.

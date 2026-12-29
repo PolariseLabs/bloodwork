@@ -826,6 +826,12 @@ priv fn private_installation(state: str) -> bool {
     state == "private" || state == "private-unverified" || state == "service-lock-changed"
 }
 
+// An unfinished setup must still be on the branch reserved for it.
+priv fn removal_branch(base: Repository, slot: str, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if present(slot, "starting")? { return slot_branch(slot, name)? }
+    current_branch(base, "$slot/project")?
+}
+
 // What a removal may delete along with the checkout. Ignored paths stay
 // listed so both the preview and the result name them.
 priv struct Clearance {
@@ -946,7 +952,7 @@ priv fn restore_packages(base: Repository, slot: str, name: str) needs { std.sys
     let stage = "$slot/.retiring"
     let root = "$slot/project"
     if std.sys.Fs.stat(slot)?.kind != .Dir || std.sys.Fs.stat(stage)?.kind != .Dir ||
-        lifecycle_admin(base, root, slot_branch(slot, name)?)?.is_empty() { fail invalid(stage) }
+        lifecycle_admin(base, root, removal_branch(base, slot, name)?)?.is_empty() { fail invalid(stage) }
     let entries = std.sys.Fs.list(stage)?
     if entries.len() == 1 && entries[0].kind == .Dir {
         let saved = "$stage/${entries[0].name}"
@@ -1001,7 +1007,7 @@ priv fn discard_held(slot: str, saved: str, guard: std.os.Fd) needs { std.sys.Fs
 priv fn git_remove(base: Repository, slot: str, registration: std.os.Fd, lock: std.os.Fd, discard: bool, discard_ignored: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Darwin } fails { std.sys.IoError } {
     let root = "$slot/project"
     let name = slot_name(slot)?
-    let branch = slot_branch(slot, name)?
+    let branch = removal_branch(base, slot, name)?
     let fd = Darwin.inherit_lock(lock.borrow().raw_fd()) catch {
         std.os.Errno { code } => fail std.sys.IoError { path: root.clone(), kind: .Other { code } },
     }
@@ -1022,7 +1028,7 @@ priv fn git_remove(base: Repository, slot: str, registration: std.os.Fd, lock: s
         std.sys.Fs.lock(registration, .Unlock)?
         std.sys.Fs.lock(registration, .Exclusive)?
         if std.sys.Fs.stat(slot)?.kind != .Dir || std.sys.Fs.stat(root)?.kind != .Dir ||
-            present(slot, ".borrow")? || branch != slot_branch(slot, name)? ||
+            present(slot, ".borrow")? || branch != removal_branch(base, slot, name)? ||
             (present(slot, ".retiring")? && present(root, "node_modules")?) { fail invalid(slot) }
         let _ = require_clean_workspace(base, slot, branch, discard, discard_ignored)?
         let _ = git_with(base.program, base.root, ["-c", "core.fsmonitor=false", "worktree", "remove", root.clone()])?
@@ -1068,7 +1074,7 @@ priv fn retire_packages(base: Repository, slot: str, name: str, registration: st
 priv fn remove_workspace(base: Repository, slot: str, args: Vec<str>, lock: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, Darwin } fails { std.sys.IoError } {
     let root = "$slot/project"
     let name = args[1]
-    let branch = slot_branch(slot, name)?
+    let branch = removal_branch(base, slot, name)?
     let discard = args.contains("--discard-packages")
     let discard_ignored = args.contains("--discard-ignored")
     let reopen = if workspace_key(branch).is_empty() { "" } else { "Reopen with bw add $name --branch $branch\n" }
@@ -1090,7 +1096,7 @@ priv fn remove_workspace(base: Repository, slot: str, args: Vec<str>, lock: std.
     // add of a reserved branch. Branch selection stays exclusive.
     std.sys.Fs.lock(registration, .Shared)?
     if std.sys.Fs.stat(store)?.kind != .Dir || std.sys.Fs.stat(slot)?.kind != .Dir ||
-        present(slot, ".borrow")? || present(slot, ".retiring")? || branch != slot_branch(slot, name)? { fail invalid(slot) }
+        present(slot, ".borrow")? || present(slot, ".retiring")? || branch != removal_branch(base, slot, name)? { fail invalid(slot) }
     let cleared = require_clean_workspace(base, slot, branch, discard, discard_ignored)?
     if cleared.detachable && private_installation(package_state(slot)?) {
         retire_packages(base, slot, name, registration, lock, discard_ignored)?
