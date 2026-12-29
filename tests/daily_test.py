@@ -1688,9 +1688,10 @@ def changed_branch(f):
     f.call('git','switch','-qc','topic/actual',cwd=root)
     row=json.loads(f.bw('status','--json',cwd=root).stdout)[0]
     assert (row['state'],row['branch'])==('inspect','topic/actual')
-    for args in [('path','desk'),('ready','desk'),('remove','desk','--confirm')]:
+    for args in [('path','desk'),('ready','desk')]:
         f.bw(*args,ok=False)
     f.call('git','switch','--detach','-q',cwd=root)
+    assert 'no branch checked out' in f.bw('remove','desk','--confirm',ok=False).stderr
     row=status(f)['desk']
     assert row['state']=='inspect' and row['branch']==''
     f.call('git','switch','-q','desk',cwd=root)
@@ -1700,6 +1701,87 @@ def changed_branch(f):
     f.call('git','mv','# branch.head forged','new\nname',cwd=root)
     row=status(f)['desk']
     assert row['state']=='dirty' and row['branch']=='desk'
+
+
+def renamed_removal(f):
+    def commit(root):
+        (root/'work').write_text('mine')
+        f.call('git','add','work',cwd=root)
+        f.call('git','commit','-qm','work',cwd=root)
+        return f.call('git','rev-parse','HEAD',cwd=root).stdout
+    def tip(branch):return f.call('git','rev-parse','--verify','refs/heads/'+branch).stdout
+    for refs in ('files','reftable'):
+        if refs=='reftable':f.call('git','refs','migrate','--ref-format=reftable')
+        # A renamed branch takes the only reference to its commits along.
+        root=Path(f.bw('ready',refs).stdout.strip())
+        f.call('git','branch','-m','topic/'+refs,cwd=root)
+        head=commit(root)
+        (root/'work').write_text('edited')
+        assert 'pending changes' in f.bw('remove',refs,'--discard-packages','--confirm',ok=False).stderr
+        f.call('git','restore','work',cwd=root)
+        (root/'notes').write_text('mine')
+        assert 'untracked' in f.bw('remove',refs,'--discard-packages','--confirm',ok=False).stderr
+        (root/'notes').unlink()
+        assert 'Keep branch topic/'+refs in f.bw('remove',refs,'--discard-packages').stdout
+        assert (root/'node_modules/dep0').is_dir()
+        done=f.bw('remove',refs,'--discard-packages','--confirm').stdout
+        assert f'Kept branch topic/{refs}' in done and f'bw add {refs} --branch topic/{refs}' in done
+        assert not root.parent.exists() and tip('topic/'+refs)==head
+        # Switching leaves both branches in place.
+        root=f.new('switched-'+refs)
+        first=commit(root)
+        f.call('git','switch','-qc','next/'+refs,'main',cwd=root)
+        second=commit(root)
+        f.bw('remove','switched-'+refs,'--confirm')
+        assert not root.parent.exists()
+        assert (tip('switched-'+refs),tip('next/'+refs))==(first,second)
+        # Commits on a detached HEAD would lose their last reference.
+        root=f.new('loose-'+refs)
+        f.call('git','switch','-q','--detach',cwd=root)
+        head=commit(root)
+        assert 'no branch checked out' in f.bw('remove','loose-'+refs,'--confirm',ok=False).stderr
+        assert f.call('git','rev-parse','HEAD',cwd=root).stdout==head
+        f.call('git','switch','-qc','saved/'+refs,cwd=root)
+        f.bw('remove','loose-'+refs,'--confirm')
+        assert tip('saved/'+refs)==head
+
+
+def renamed_marker(f):
+    # Setup can stop between publishing the base and dropping its marker.
+    root=f.new('desk')
+    marker=root.parent/'git-checkout'
+    saved=f.call('git','rev-parse','HEAD',cwd=root).stdout+'desk'
+    f.call('git','branch','-m','topic/desk',cwd=root)
+    f.call('git','commit','-qm','work','--allow-empty',cwd=root)
+    marker.write_text(saved+'bad')
+    f.bw('remove','desk','--confirm',ok=False)
+    marker.write_text(saved)
+    f.bw('path','desk',ok=False)
+    assert marker.is_file() and root.is_dir()
+    f.bw('remove','desk','--confirm')
+    assert not root.parent.exists()
+    f.call('git','rev-parse','--verify','refs/heads/topic/desk')
+
+
+def renamed_rollback(f):
+    # A failed or interrupted removal restores packages on the new branch.
+    root=removal_fixture(f,'desk')
+    f.call('git','branch','-m','topic/desk',cwd=root)
+    inode=(root/'node_modules').stat().st_ino
+    args=['remove','desk','--confirm','--discard-packages']
+    f.env['RESPONSE']='reject'
+    f.bw(*args,ok=False)
+    assert (root/'node_modules').stat().st_ino==inode and not (root.parent/'.retiring').exists()
+    f.env['RESPONSE']='occupied'
+    f.bw(*args,ok=False)
+    assert status(f)['desk']['state']=='interrupted'
+    (root/'node_modules').rmdir()
+    f.bw('recover','desk','--idle')
+    assert (root/'node_modules').stat().st_ino==inode and not (root.parent/'.retiring').exists()
+    f.env['RESPONSE']=''
+    f.bw(*args)
+    assert not root.parent.exists()
+    f.call('git','rev-parse','--verify','refs/heads/topic/desk')
 
 
 def decomposed_registration(f):
@@ -4696,7 +4778,7 @@ if __name__=='__main__':
     if not __debug__:raise SystemExit('Enable Python assertions')
     for case in [agent_claims,discard_ignored,nothing_to_recover,registration_extras,historical_stack,registration_edits,scoped_layout,adjacent_scopes,filtered_checkout,repeated_merge,preserved_merge,checkout_settings,tracked_links,wide_delta,outside_links,preserved_times,checkout_guard,frozen_guard,omitted_registration,queued_registration,pending_registration,broken_registration,pending_pick,hidden_submodule,status_head,hidden_status,operation_status,status_drift,path_readers,list_failure,combined_lookup,selected_unborn,identical_recovery,replaced_objects,shallow_review,relative_include,identical_history,replacement_tree,ancestry_failure,transfer_checks,relative_global,relative_start,parallel_reopen,packed_drift,retry_occupied,parallel_branches,vanished_worktree,vanished_parent,service_cleanup,service_locks,ancestor_locks,fresh_directory_links,mixed_installations,nested_installation,many_installations,registration_retry,last_registration,parallel_removal,compile_link,cache_tracking,cache_case,cache_repositories,automatic_cache,removal_guards,first_install_cleanup,cache_replacements,cache_unborn,cache_aliases,directory_links,deep_packages,wide_packages,merge_collisions,merge_settings,merge_strategies,merge_repeat,merge_concurrent,index_hook,new_registration,mixed_virtual,virtual_layout,virtual_view,nested_view,workspace_layout,workspace_view,reftable_interrupt,unborn_refs,reftable_names,snapshot_advice,branch_case,branch_prefix_race,lock_advice,scoped_names,slot_aliases,dirty_attribute_removal,dirty_selection,dirty_checkout,dirty_interrupt,dirty_rename,dirty_drift,dirty_hooks,dirty_fallback,local_install,filtered_links,prior_install,ready_without_bun,relocated_links,relocation_chain,filtered_scopes,partitioned_packages,remove_queued,removal_rollback,removal_interrupt,removal_orphan,removal_monitor,removal_swap,removal_links,publication_progress,
                  registration_races,stalled_scan,delayed_ready,waiting_changes,publication_handoff,delayed_publication,native_configuration,parallel_ready,
-                 inside_checkout,changed_branch,relative_registration,decomposed_registration,private_root_changes,nested_packages,
+                 inside_checkout,changed_branch,renamed_removal,renamed_marker,renamed_rollback,relative_registration,decomposed_registration,private_root_changes,nested_packages,
                  selection,preservation,active,existing_feature,native_ready,interrupted_checkout,writable_packages,
                  matching_tip,checkout_drift,divergent_branch,hook_invalidation,hook_environment,transfer_recovery,
                  converted_checkout,ordinary_tools]:
