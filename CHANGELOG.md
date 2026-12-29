@@ -1,5 +1,11 @@
 # @polarise/bloodwork
 
+## 0.9.0-alpha.4
+
+### Patch Changes
+
+- 21bdcc2: `bw remove` now works after a worktree's branch was renamed or switched, and keeps the branch it is on. It still refuses when no branch is checked out, because those commits could be lost.
+
 ## 0.9.0-alpha.3
 
 ### Patch Changes
