@@ -502,8 +502,14 @@ priv fn linked_locked(base: Repository, store: str, name: str, args: Vec<str>, l
     // interrupted in between, verify ownership before finishing cleanup.
     if !fresh && present(slot, "git-checkout")? && !present(slot, "starting")? {
         let branch = slot_branch(slot, name)?
-        verify_branch(base, root, branch)?
-        let _ = verify_checkout_marker(base, slot, branch)?
+        if verb == "remove" {
+            // Setup finished, so HEAD may have moved since. Removal has
+            // checked the current branch and compares every file itself.
+            if !read_marker("$slot/git-checkout")?.ends_with("\n$branch") { fail invalid(slot) }
+        } else {
+            verify_branch(base, root, branch)?
+            let _ = verify_checkout_marker(base, slot, branch)?
+        }
         std.sys.Fs.remove("$slot/git-checkout")?
         if verb == "recover" && !present(slot, ".borrow")? {
             std.sys.Stdio.write_out("$root\n")?
